@@ -1,4 +1,35 @@
-"""Atomic CRC32-framed append-only WAL storage with snapshot compaction."""
+"""Crash-safe disk storage using a write-ahead log (WAL) and snapshots.
+
+What lives in the node's data folder:
+  - ``raft.wal``: a log file where every new save is appended to the end. Each record stores
+    one batch of changes (updated term/vote, optional log rollback point, and new log entries).
+  - ``snapshot.dat``: a single file holding a full copy of the app's state and cluster voter
+    list at a specific log index, so older entries in ``raft.wal`` can be thrown away.
+
+How each record (and ``snapshot.dat``) is laid out on disk:
+
+    +--------------------+--------------------+---------------------------+
+    | payload_len (4B)   |  CRC32 checksum    |     UTF-8 JSON payload    |
+    | (big-endian uint)  |  (4B big-endian)   |   (payload_len bytes)     |
+    +--------------------+--------------------+---------------------------+
+
+How this protects against crashes and disk errors:
+  1. **Half-written record at the end vs. real corruption**:
+     If the machine loses power halfway through appending a new record to the end of
+     ``raft.wal``, the last record on disk will be incomplete (cut off mid-write). On startup,
+     ``load()`` simply trims that incomplete tail back to the last complete record.
+     By contrast, if a *complete* record fails its CRC32 checksum, its bytes were corrupted on
+     disk — ``load()`` raises ``WalCorruptionError`` instead of silently starting with bad data.
+  2. **Safe two-step log cleanup (compaction)**:
+     When saving a snapshot, we write ``snapshot.tmp``, flush it to disk, and atomically rename
+     it to ``snapshot.dat`` *before* we shrink ``raft.wal``. If power fails between step 1 and
+     step 2, ``snapshot.dat`` already has the newer state, and ``load()`` simply ignores any
+     older duplicate entries left over in ``raft.wal``.
+  3. **Background thread for disk writes**:
+     Disk writes can pause for several milliseconds (especially with ``fsync``). All file I/O
+     runs on a single dedicated background thread so ``asyncio`` stays responsive while writes
+     still finish in the exact order they were requested.
+"""
 
 from __future__ import annotations
 
@@ -29,6 +60,7 @@ class WalCorruptionError(RaftError):
 
 
 def _frame(payload: bytes) -> bytes:
+    # Mask with 0xFFFFFFFF so the CRC32 checksum is always a positive 32-bit number.
     crc = zlib.crc32(payload) & 0xFFFFFFFF
     return _HEADER_STRUCT.pack(len(payload), crc) + payload
 
@@ -158,6 +190,7 @@ def _decode_snapshot(raw: bytes) -> Snapshot:
 
 
 def _fsync_dir(directory: Path) -> None:
+    """Flush the folder itself to disk so newly created or renamed files survive power loss."""
     dir_fd = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(dir_fd)
@@ -204,7 +237,12 @@ class InMemoryStorage(Storage):
 
 
 class FileWalStorage(Storage):
-    """Append-only CRC32-framed WAL + atomic snapshot compaction on a 1-worker thread."""
+    """Disk-backed WAL and snapshot storage running on a single background thread.
+
+    Using a 1-worker thread pool (instead of multiple worker threads) guarantees two things:
+    back-to-back ``persist()`` calls always run in exact order, and the in-memory copy of the
+    log (``_cached_*``) is only ever touched by one thread so no locks are needed.
+    """
 
     def __init__(self, directory: Path | str, *, fsync: bool = True) -> None:
         self._dir = Path(directory)
@@ -225,6 +263,7 @@ class FileWalStorage(Storage):
         self._dir.mkdir(parents=True, exist_ok=True)
         created = not self._wal_path.exists()
         if created:
+            # Create an empty log file and flush the folder so the file name is durable.
             with self._wal_path.open("ab"):
                 pass
             if self._fsync:
@@ -232,6 +271,8 @@ class FileWalStorage(Storage):
 
         snapshot: Snapshot | None = None
         if self._snap_path.exists():
+            # snapshot.dat is always replaced all at once via os.replace, so it can never be
+            # "half-appended". Any cut-off bytes or bad checksum here means real corruption.
             snapshot = _decode_snapshot(self._snap_path.read_bytes())
 
         hard_state = HardState()
@@ -244,15 +285,19 @@ class FileWalStorage(Storage):
             while valid_offset < file_size:
                 header = f.read(_HEADER_STRUCT.size)
                 if len(header) < _HEADER_STRUCT.size:
+                    # Cut-off header at the end of the file (crash mid-write); safe to trim.
                     torn_tail = True
                     break
                 payload_len, expected_crc = _HEADER_STRUCT.unpack(header)
                 if valid_offset + _HEADER_STRUCT.size + payload_len > file_size:
+                    # Cut-off payload at the end of the file (crash mid-write); safe to trim.
                     torn_tail = True
                     break
                 payload = f.read(payload_len)
                 actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
                 if actual_crc != expected_crc:
+                    # The full record is present, yet its checksum is wrong -> real disk
+                    # corruption. Fail loudly instead of guessing or skipping data.
                     raise WalCorruptionError(
                         f"CRC32 mismatch at offset {valid_offset}: "
                         f"expected {expected_crc:#010x}, got {actual_crc:#010x}"
@@ -267,13 +312,17 @@ class FileWalStorage(Storage):
                 valid_offset += _HEADER_STRUCT.size + payload_len
 
         if torn_tail:
+            # Chop off the incomplete final record so future appends start cleanly.
             with self._wal_path.open("r+b") as f:
                 f.truncate(valid_offset)
                 f.flush()
                 if self._fsync:
                     os.fsync(f.fileno())
 
-        # Drop any WAL entries already covered by snapshot.dat (crash between snap & WAL rewrite).
+        # Recovery if a crash happened mid-compaction: if we saved the new snapshot.dat
+        # (step 1) and crashed before shrinking raft.wal (step 2), the old WAL still contains
+        # entries already covered by the snapshot. Drop those duplicates and make sure
+        # current_term never goes backwards below the snapshot's term.
         if snapshot is not None:
             entries = [e for e in entries if e.index > snapshot.last_included_index]
             if snapshot.last_included_term > hard_state.current_term:
@@ -293,6 +342,7 @@ class FileWalStorage(Storage):
         )
 
     def _atomic_write_file(self, tmp_path: Path, target_path: Path, data: bytes) -> None:
+        """Write to a temp file, flush to disk, swap it over target, then flush the folder."""
         with tmp_path.open("wb") as f:
             f.write(data)
             f.flush()
@@ -324,11 +374,17 @@ class FileWalStorage(Storage):
             self._cached_entries.extend(entries)
 
         if snapshot is not None:
-            # 1. Atomically replace snapshot.dat first (crash-safe even if crash occurs before #2).
+            # Safe two-step compaction (the order matters!):
+            # Step 1: Save and swap in snapshot.dat FIRST. If we crash before Step 2, the new
+            # snapshot is already safely on disk and _load_sync() will skip old WAL duplicates.
+            # Doing Step 2 first would risk losing committed data if a crash happened after
+            # shrinking raft.wal but before snapshot.dat was saved.
             self._atomic_write_file(
                 self._snap_tmp_path, self._snap_path, _encode_snapshot(snapshot)
             )
-            # 2. Atomically compact raft.wal to just current hard_state + uncompacted tail entries.
+            # Step 2: Close the open log file, swap in a freshly shrunk raft.wal containing
+            # only the current term/vote plus entries *after* the snapshot, then reopen it
+            # for fast appending.
             if self._file is not None:
                 self._file.close()
                 self._file = None

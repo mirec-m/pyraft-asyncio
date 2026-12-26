@@ -1,4 +1,28 @@
-"""Length-prefixed asyncio TCP transport with bounded drop-on-full per-peer queues."""
+"""TCP network transport for Raft nodes using length-prefixed messages.
+
+How messages are sent over the wire:
+
+    +--------------------+---------------------------------------------+
+    | frame_len (4B)     |   JSON/base64 encoded RPC (raft.transport)  |
+    | (big-endian uint)  |              (frame_len bytes)              |
+    +--------------------+---------------------------------------------+
+
+Each node opens its own outgoing TCP connection to each peer, and listens on a server socket
+for incoming connections from peers.
+
+Key design choices for Raft:
+  - **``send()`` never waits for the network**: if one peer is slow or unreachable, Raft must
+    not freeze while talking to healthy peers. ``send()`` simply drops the message into a
+    fixed-size queue for that peer and throws it away if the queue is full. Raft handles
+    missing messages naturally by retrying on its normal heartbeat and election timers.
+  - **Connect on demand & auto-reconnect**: each peer has a background ``_sender_loop`` task
+    that opens a TCP connection when the first message arrives, and closes + retries after
+    ``reconnect_delay_s`` if the connection breaks.
+  - **Clean shutdown order**: in Python 3.12+, ``server.wait_closed()`` waits until every open
+    client connection closes. Because peers keep their sockets open between messages, ``stop()``
+    cancels and waits for all sender and connection tasks *before* calling ``wait_closed()`` so
+    shutdown never hangs.
+"""
 
 from __future__ import annotations
 
@@ -54,9 +78,11 @@ class AsyncioTcpTransport(Transport):
         return self._bound_port
 
     def update_peer_addr(self, peer_id: NodeId, addr: tuple[str, int]) -> None:
-        """Update (or register) a peer's TCP address (useful with ephemeral port 0)."""
+        """Update (or register) a peer's TCP address (useful with ephemeral port 0 or join)."""
         self._peer_addrs[peer_id] = addr
         if peer_id not in self._queues:
+            # Dynamically added peer (e.g., via add_server): allocate its queue and spin up a
+            # sender loop immediately if the transport is already running.
             self._queues[peer_id] = asyncio.Queue(maxsize=self._max_queue_size)
             if self._server is not None and not self._stopping:
                 self._sender_tasks.append(
@@ -89,8 +115,12 @@ class AsyncioTcpTransport(Transport):
     async def stop(self) -> None:
         self._stopping = True
         if self._server is not None:
+            # Stop accepting new connections first.
             self._server.close()
 
+        # Cancel & wait for all active sender and incoming-connection tasks BEFORE calling
+        # server.wait_closed(). In Python 3.12+, wait_closed() waits until every open peer
+        # handler exits, so leaving idle peer connections open would hang shutdown forever.
         all_tasks: list[asyncio.Task[None]] = [*self._sender_tasks, *self._conn_tasks]
         for task in all_tasks:
             task.cancel()
@@ -104,7 +134,12 @@ class AsyncioTcpTransport(Transport):
             self._server = None
 
     def send(self, peer_id: NodeId, message: RpcMessage) -> None:
-        """Enqueue encoded RPC without blocking; drop immediately if peer queue is full."""
+        """Queue an encoded RPC without waiting; drop it immediately if the peer's queue is full.
+
+        Dropping when full is intentional: Raft is built for unreliable networks and will resend
+        on the next heartbeat/election tick, whereas waiting here would freeze the whole node
+        for every other healthy peer.
+        """
         queue = self._queues.get(peer_id)
         if queue is None or self._stopping:
             self.dropped_count += 1
@@ -121,6 +156,7 @@ class AsyncioTcpTransport(Transport):
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        """Read length-prefixed messages from one peer until the socket closes or breaks."""
         task = asyncio.current_task()
         if task is not None:
             self._conn_tasks.add(task)
@@ -131,6 +167,8 @@ class AsyncioTcpTransport(Transport):
                 except (asyncio.IncompleteReadError, ConnectionError, OSError):
                     break
                 (frame_len,) = _LEN_STRUCT.unpack(header)
+                # Drop empty or huge messages before allocating memory, protecting against
+                # corrupted TCP streams or misbehaving peers.
                 if frame_len == 0 or frame_len > self._max_frame_bytes:
                     break
                 try:
@@ -151,6 +189,12 @@ class AsyncioTcpTransport(Transport):
                 self._conn_tasks.discard(task)
 
     async def _sender_loop(self, peer_id: NodeId) -> None:
+        """Send queued messages to one peer, connecting on demand and reconnecting on errors.
+
+        If connecting or writing fails, we discard that single message rather than retrying it
+        forever: Raft will send fresh state (newer heartbeats or log entries) on the next timer
+        tick, so we avoid getting stuck behind stale messages.
+        """
         queue = self._queues[peer_id]
         writer: asyncio.StreamWriter | None = None
         try:

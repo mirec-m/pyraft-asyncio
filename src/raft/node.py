@@ -1,4 +1,23 @@
-"""Single-actor asyncio RaftNode runtime shell wrapping sans-I/O RaftCore."""
+"""Asyncio runtime shell that connects RaftCore to real timers, disk, and network.
+
+How concurrency is kept safe:
+  ``RaftNode`` feeds every incoming event (network messages, timers, client requests) into a
+  single queue (``self._inbox``) and processes items **one at a time** in ``_actor_loop()``.
+
+  Why not handle network messages directly when they arrive?
+  In ``asyncio``, whenever a coroutine pauses at ``await self.storage.persist(...)``, another
+  coroutine can run. If two messages were processed at the same time, message #2 could read or
+  reply with new state *before* message #1's term/vote finished writing to disk — breaking
+  Raft's core safety rule (always save ``currentTerm``, ``votedFor``, and log changes to disk
+  *before* sending any network reply).
+
+  Using a one-at-a-time queue avoids that entire class of bugs:
+    1. Public methods (``submit``, ``read_barrier``, ``add_server``, ``remove_server``,
+       ``compact_log``), timers, and network callbacks simply drop an item into ``_inbox``
+       and wait on a ``Future``.
+    2. ``_actor_loop`` pops one item, calls ``self._core.step(event)``, and runs the returned
+       actions in exact order — so disk writes always finish before any network messages go out.
+"""
 
 from __future__ import annotations
 
@@ -53,14 +72,15 @@ from raft.types import (
 
 
 def _now_ms() -> int:
+    """Steady clock in whole milliseconds (never jumps backward if system time changes)."""
     return int(time.monotonic() * 1000)
 
 
 class RaftNode(RaftNodeProtocol):
-    """Strict single-actor asyncio runtime for sans-I/O RaftCore.
+    """Asyncio Raft node that processes all events one at a time via an inbox queue.
 
-    Every event is processed sequentially with PersistEffect awaited strictly
-    before any SendRpcEffect from that step is dispatched.
+    Every event finishes saving to disk (PersistEffect) before any network messages
+    (SendRpcEffect) from that step are sent out.
     """
 
     def __init__(
@@ -85,6 +105,11 @@ class RaftNode(RaftNodeProtocol):
         self._join = join
 
         self._core: RaftCore | None = None
+        # What can be placed in the inbox queue:
+        #   - RaftEvent: normal protocol input (RPC, timer tick, client write/read/config)
+        #   - asyncio.Future[Snapshot | None]: a manual compact_log() request, queued here so
+        #     it never runs at the same time as an entry being applied or written to disk
+        #   - None: stop signal posted by stop() to shut down the loop cleanly
         self._inbox: asyncio.Queue[RaftEvent | asyncio.Future[Snapshot | None] | None] = (
             asyncio.Queue()
         )
@@ -101,6 +126,8 @@ class RaftNode(RaftNodeProtocol):
         self._proposal_waiters: dict[int, asyncio.Future[ApplyResult]] = {}
         self._barrier_waiters: dict[int, asyncio.Future[LogIndex]] = {}
         self._config_waiters: dict[int, asyncio.Future[tuple[NodeId, ...]]] = {}
+        # Holds return bytes from StateMachine.apply() until ProposalCommittedEffect delivers
+        # them to the waiting caller's Future right afterward.
         self._applied_results: dict[LogIndex, bytes] = {}
 
     async def start(self) -> None:
@@ -108,6 +135,9 @@ class RaftNode(RaftNodeProtocol):
             return
         self._loop = asyncio.get_running_loop()
         persisted = await self.storage.load()
+        # Load any saved snapshot into the app's StateMachine BEFORE starting the main loop.
+        # RaftCore assumes everything up through snapshot.last_included_index is already loaded
+        # and will only send entries *after* that index to StateMachine.apply().
         if persisted.snapshot is not None:
             self.state_machine.restore(
                 persisted.snapshot.last_included_index,
@@ -136,10 +166,12 @@ class RaftNode(RaftNodeProtocol):
         self._running = False
         self._cancel_election_timer()
         self._cancel_heartbeat_timer()
+        # Drop None into the queue so the main loop finishes its current item and exits.
         self._inbox.put_nowait(None)
         if self._actor_task is not None:
             await self._actor_task
             self._actor_task = None
+        # Fail any clients still waiting on submit/read_barrier/config calls so they don't hang.
         self._fail_all_waiters(NodeStoppedError(f"Node {self.node_id!r} stopped"))
 
     async def submit(self, command: bytes, timeout: float | None = None) -> ApplyResult:
@@ -210,7 +242,11 @@ class RaftNode(RaftNodeProtocol):
             raise ProposalTimeoutError(f"Config change {change_id} timed out") from exc
 
     async def compact_log(self) -> Snapshot | None:
-        """Take an on-demand snapshot of all applied entries through the actor loop."""
+        """Take a manual snapshot of all applied entries through the main inbox loop.
+
+        Sending this through ``_inbox`` ensures the app's StateMachine isn't halfway through
+        applying a command when ``snapshot()`` runs, and avoids clashing with other disk writes.
+        """
         if not self._running or self._loop is None:
             raise NodeStoppedError(f"Node {self.node_id!r} is stopped")
         fut: asyncio.Future[Snapshot | None] = self._loop.create_future()
@@ -271,8 +307,10 @@ class RaftNode(RaftNodeProtocol):
         self._applied_results.clear()
 
     async def _run_compaction(self) -> Snapshot | None:
+        """Save a snapshot of the app at ``last_applied`` and shrink the on-disk log (§7)."""
         assert self._core is not None
         if self._core.last_applied <= self._core.snapshot_index:
+            # Nothing new has been applied since the last snapshot.
             return None
         data = self.state_machine.snapshot()
         snap_effects = self._core.step(
@@ -293,6 +331,7 @@ class RaftNode(RaftNodeProtocol):
         return self._core.snapshot
 
     async def _actor_loop(self) -> None:
+        """Main loop: pull one item from the inbox, step RaftCore, and execute its effects."""
         assert self._core is not None
         assert self._loop is not None
         while True:
@@ -300,6 +339,7 @@ class RaftNode(RaftNodeProtocol):
             if item is None:
                 break
             if isinstance(item, asyncio.Future):
+                # Manual compact_log() request.
                 try:
                     snap = await self._run_compaction()
                 except Exception as exc:
@@ -310,6 +350,8 @@ class RaftNode(RaftNodeProtocol):
                         item.set_result(snap)
                 continue
             effects = self._core.step(item)
+            # Run effects in the exact order RaftCore returned them: disk writes always come
+            # before network sends, and applying entries comes before waking up waiting clients.
             for effect in effects:
                 match effect:
                     case PersistEffect():
@@ -320,6 +362,8 @@ class RaftNode(RaftNodeProtocol):
                             snapshot=effect.snapshot,
                         )
                     case InstallSnapshotEffect():
+                        # Runs right after PersistEffect(snapshot=...), so the snapshot is
+                        # already safely on disk before we replace the app's in-memory state.
                         self.state_machine.restore(
                             effect.snapshot.last_included_index,
                             effect.snapshot.data,
@@ -345,6 +389,8 @@ class RaftNode(RaftNodeProtocol):
                     case CancelHeartbeatTimerEffect():
                         self._cancel_heartbeat_timer()
                     case ApplyEntriesEffect():
+                        # Only pass user COMMAND entries to the application StateMachine.
+                        # NOOP and CONFIG entries are internal to Raft itself.
                         for entry in effect.entries:
                             if entry.kind is EntryKind.COMMAND:
                                 res = self.state_machine.apply(entry.index, entry.command)
@@ -370,6 +416,9 @@ class RaftNode(RaftNodeProtocol):
                             )
                             waiter.set_exception(err)
                     case ReadBarrierReadyEffect():
+                        # Return last_command_index (the highest user command index) rather than
+                        # the raw Raft log index, because NOOP/CONFIG entries are skipped by the
+                        # app's StateMachine and don't move its last_applied index forward.
                         b_waiter = self._barrier_waiters.pop(effect.barrier_id, None)
                         if b_waiter is not None and not b_waiter.done():
                             b_waiter.set_result(effect.last_command_index)
@@ -398,6 +447,8 @@ class RaftNode(RaftNodeProtocol):
                                 c_err = ConfigChangeError(effect.reason)
                             c_waiter.set_exception(c_err)
 
+            # Automatic log cleanup: if enough new entries have been applied since our last
+            # snapshot, take a snapshot now after all effects for this step have finished.
             threshold = self._config.snapshot_threshold_entries
             if (
                 threshold is not None
