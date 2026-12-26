@@ -1,0 +1,357 @@
+"""Pure synchronous Discrete-Event Simulator (DES) for sans-I/O RaftCore."""
+
+from __future__ import annotations
+
+import heapq
+import random
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+
+from raft.core import (
+    ApplyEntriesEffect,
+    CancelElectionTimerEffect,
+    CancelHeartbeatTimerEffect,
+    ElectionTimeoutEvent,
+    HeartbeatTimeoutEvent,
+    PersistEffect,
+    RaftConfig,
+    RaftCore,
+    RaftEvent,
+    ResetElectionTimerEffect,
+    ResetHeartbeatTimerEffect,
+    RpcReceivedEvent,
+    SendRpcEffect,
+    StartEvent,
+)
+from raft.types import (
+    HardState,
+    LogEntry,
+    NodeId,
+    PersistedState,
+    RequestVoteResponse,
+    Role,
+    RpcMessage,
+)
+from tests.harness.invariants import NodeSnapshot, RaftInvariantMonitor
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkConfig:
+    """Simulated network latency, drop, and duplication parameters."""
+
+    min_delay_ms: int = 5
+    max_delay_ms: int = 20
+    drop_rate: float = 0.0
+    dup_rate: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedRpc:
+    """Record of every RPC emitted during simulation."""
+
+    sent_at_ms: int
+    src: NodeId
+    dst: NodeId
+    message: RpcMessage
+    dropped: bool
+
+
+class SimStorage:
+    """Crash-safe in-memory storage tracking atomic PersistEffect updates."""
+
+    def __init__(self, initial: PersistedState | None = None) -> None:
+        if initial is not None:
+            self.hard_state: HardState = initial.hard_state
+            self.entries: list[LogEntry] = list(initial.entries)
+        else:
+            self.hard_state = HardState()
+            self.entries = []
+
+    def apply_persist(self, effect: PersistEffect) -> None:
+        if effect.hard_state is not None:
+            self.hard_state = effect.hard_state
+        if effect.truncate_from is not None:
+            self.entries = [e for e in self.entries if e.index < effect.truncate_from]
+        if effect.entries:
+            self.entries.extend(effect.entries)
+
+    def load(self) -> PersistedState:
+        return PersistedState(hard_state=self.hard_state, entries=tuple(self.entries))
+
+
+@dataclass(frozen=True, order=True, slots=True)
+class _ScheduledEvent:
+    deliver_at_ms: int
+    seq: int
+
+
+class SimulatedCluster:
+    """Deterministic single-threaded heapq simulator driving RaftCore directly."""
+
+    def __init__(
+        self,
+        node_ids: Sequence[NodeId],
+        seed: int = 42,
+        raft_config: RaftConfig | Mapping[NodeId, RaftConfig] | None = None,
+        network_config: NetworkConfig | None = None,
+        initial_storage: Mapping[NodeId, PersistedState] | None = None,
+    ) -> None:
+        if not node_ids:
+            raise ValueError("node_ids must be non-empty")
+        if len(set(node_ids)) != len(node_ids):
+            raise ValueError("node_ids must be unique")
+
+        self.node_ids: tuple[NodeId, ...] = tuple(node_ids)
+        self.network_config = network_config if network_config is not None else NetworkConfig()
+        self._base_rng = random.Random(seed)
+        self._net_rng = random.Random(self._base_rng.randrange(1 << 62))
+        self.now_ms: int = 0
+
+        self._configs: dict[NodeId, RaftConfig] = {}
+        for nid in self.node_ids:
+            if isinstance(raft_config, Mapping):
+                self._configs[nid] = raft_config[nid]
+            elif raft_config is not None:
+                self._configs[nid] = raft_config
+            else:
+                self._configs[nid] = RaftConfig()
+
+        self._storages: dict[NodeId, SimStorage] = {
+            nid: SimStorage(initial_storage.get(nid) if initial_storage is not None else None)
+            for nid in self.node_ids
+        }
+        self._nodes: dict[NodeId, RaftCore] = {}
+        self._up: dict[NodeId, bool] = {}
+        self._active_election_timer: dict[NodeId, int | None] = {}
+        self._active_heartbeat_timer: dict[NodeId, int | None] = {}
+        self._dropped_links: set[tuple[NodeId, NodeId]] = set()
+
+        self._queue: list[tuple[_ScheduledEvent, NodeId, RaftEvent]] = []
+        self._seq: int = 0
+        self.sent_messages: list[CapturedRpc] = []
+        self.monitor = RaftInvariantMonitor()
+
+        for nid in self.node_ids:
+            self._nodes[nid] = self._make_core(nid)
+            self._up[nid] = True
+            self._active_election_timer[nid] = None
+            self._active_heartbeat_timer[nid] = None
+
+    def _make_core(self, node_id: NodeId) -> RaftCore:
+        peers = tuple(n for n in self.node_ids if n != node_id)
+        node_rng = random.Random(self._base_rng.randrange(1 << 62))
+        return RaftCore(
+            node_id=node_id,
+            peers=peers,
+            config=self._configs[node_id],
+            persisted=self._storages[node_id].load(),
+            rng=node_rng,
+        )
+
+    def _schedule(self, deliver_at_ms: int, target: NodeId, event: RaftEvent) -> None:
+        self._seq += 1
+        heapq.heappush(self._queue, (_ScheduledEvent(deliver_at_ms, self._seq), target, event))
+
+    def start_all(self) -> None:
+        """Deliver StartEvent to all currently running nodes."""
+        for nid in self.node_ids:
+            if self._up[nid]:
+                self._schedule(self.now_ms, nid, StartEvent(now_ms=self.now_ms))
+
+    def node(self, node_id: NodeId) -> RaftCore:
+        return self._nodes[node_id]
+
+    def storage(self, node_id: NodeId) -> SimStorage:
+        return self._storages[node_id]
+
+    def is_up(self, node_id: NodeId) -> bool:
+        return self._up[node_id]
+
+    def leaders(self) -> list[NodeId]:
+        return [
+            nid for nid in self.node_ids if self._up[nid] and self._nodes[nid].role is Role.LEADER
+        ]
+
+    def single_leader(self) -> NodeId | None:
+        found = self.leaders()
+        return found[0] if len(found) == 1 else None
+
+    # --- Fault controls ---
+
+    def drop_link(self, src: NodeId, dst: NodeId) -> None:
+        self._dropped_links.add((src, dst))
+
+    def restore_link(self, src: NodeId, dst: NodeId) -> None:
+        self._dropped_links.discard((src, dst))
+
+    def partition(self, group_a: Iterable[NodeId], group_b: Iterable[NodeId]) -> None:
+        a_list = list(group_a)
+        b_list = list(group_b)
+        for a in a_list:
+            for b in b_list:
+                self._dropped_links.add((a, b))
+                self._dropped_links.add((b, a))
+
+    def isolate(self, node_id: NodeId) -> None:
+        for peer in self.node_ids:
+            if peer != node_id:
+                self._dropped_links.add((node_id, peer))
+                self._dropped_links.add((peer, node_id))
+
+    def heal_all(self) -> None:
+        self._dropped_links.clear()
+
+    def crash_node(self, node_id: NodeId) -> None:
+        """Abruptly crash node: discard volatile state and active timers, keep SimStorage."""
+        self._up[node_id] = False
+        self._active_election_timer[node_id] = None
+        self._active_heartbeat_timer[node_id] = None
+
+    def restart_node(self, node_id: NodeId) -> None:
+        """Restart node from durable SimStorage and deliver StartEvent."""
+        self._nodes[node_id] = self._make_core(node_id)
+        self._up[node_id] = True
+        self._active_election_timer[node_id] = None
+        self._active_heartbeat_timer[node_id] = None
+        self._schedule(self.now_ms, node_id, StartEvent(now_ms=self.now_ms))
+
+    def inject_rpc(self, src: NodeId, dst: NodeId, message: RpcMessage, delay_ms: int = 0) -> None:
+        """Inject an RPC directly into dst's queue (bypasses drop_rate/links)."""
+        self._schedule(
+            self.now_ms + delay_ms,
+            dst,
+            RpcReceivedEvent(now_ms=self.now_ms + delay_ms, sender=src, message=message),
+        )
+
+    # --- Simulation stepping ---
+
+    def step_one(self) -> bool:
+        """Execute the single earliest queued event and check all cluster invariants."""
+        if not self._queue:
+            return False
+        sched, target, raw_event = heapq.heappop(self._queue)
+        self.now_ms = sched.deliver_at_ms
+
+        if not self._up[target]:
+            return True
+
+        # Ignore cancelled/stale timer events.
+        if isinstance(raw_event, ElectionTimeoutEvent) and (
+            self._active_election_timer[target] != raw_event.timer_id
+        ):
+            return True
+        if isinstance(raw_event, HeartbeatTimeoutEvent) and (
+            self._active_heartbeat_timer[target] != raw_event.timer_id
+        ):
+            return True
+
+        core = self._nodes[target]
+        effects = core.step(raw_event)
+        self.monitor.check_step_effects(target, effects)
+
+        for effect in effects:
+            match effect:
+                case PersistEffect():
+                    self._storages[target].apply_persist(effect)
+                case ApplyEntriesEffect():
+                    self.monitor.record_applied(target, effect.entries)
+                case ResetElectionTimerEffect():
+                    self._active_election_timer[target] = effect.timer_id
+                    fire_at = self.now_ms + effect.delay_ms
+                    self._schedule(
+                        fire_at,
+                        target,
+                        ElectionTimeoutEvent(now_ms=fire_at, timer_id=effect.timer_id),
+                    )
+                case CancelElectionTimerEffect():
+                    self._active_election_timer[target] = None
+                case ResetHeartbeatTimerEffect():
+                    self._active_heartbeat_timer[target] = effect.timer_id
+                    fire_at = self.now_ms + effect.delay_ms
+                    self._schedule(
+                        fire_at,
+                        target,
+                        HeartbeatTimeoutEvent(now_ms=fire_at, timer_id=effect.timer_id),
+                    )
+                case CancelHeartbeatTimerEffect():
+                    self._active_heartbeat_timer[target] = None
+                case SendRpcEffect():
+                    if (
+                        isinstance(effect.message, RequestVoteResponse)
+                        and not effect.message.pre_vote
+                        and effect.message.vote_granted
+                    ):
+                        self.monitor.record_vote_granted(
+                            target, effect.message.term, effect.peer_id
+                        )
+                    self._deliver_rpc(target, effect.peer_id, effect.message)
+
+        self._check_invariants()
+        return True
+
+    def _deliver_rpc(self, src: NodeId, dst: NodeId, message: RpcMessage) -> None:
+        dropped = (src, dst) in self._dropped_links or (
+            self.network_config.drop_rate > 0
+            and self._net_rng.random() < self.network_config.drop_rate
+        )
+        self.sent_messages.append(
+            CapturedRpc(sent_at_ms=self.now_ms, src=src, dst=dst, message=message, dropped=dropped)
+        )
+        if dropped:
+            return
+
+        deliveries = (
+            2
+            if (
+                self.network_config.dup_rate > 0
+                and self._net_rng.random() < self.network_config.dup_rate
+            )
+            else 1
+        )
+        for _ in range(deliveries):
+            delay = self._net_rng.randint(
+                self.network_config.min_delay_ms, self.network_config.max_delay_ms
+            )
+            deliver_at = self.now_ms + delay
+            self._schedule(
+                deliver_at,
+                dst,
+                RpcReceivedEvent(now_ms=deliver_at, sender=src, message=message),
+            )
+
+    def _check_invariants(self) -> None:
+        snapshots = {
+            nid: NodeSnapshot(
+                node_id=nid,
+                role=core.role,
+                current_term=core.current_term,
+                voted_for=core.voted_for,
+                commit_index=core.commit_index,
+                last_applied=core.last_applied,
+                log=core.log,
+            )
+            for nid, core in self._nodes.items()
+            if self._up[nid]
+        }
+        self.monitor.check_cluster(snapshots)
+
+    def run_for_ms(self, duration_ms: int) -> int:
+        """Advance simulation until now_ms reaches target time (or queue empties)."""
+        target_ms = self.now_ms + duration_ms
+        steps = 0
+        while self._queue and self._queue[0][0].deliver_at_ms <= target_ms:
+            self.step_one()
+            steps += 1
+        self.now_ms = target_ms
+        return steps
+
+    def run_until(self, predicate: Callable[[], bool], max_ms: int = 10_000) -> bool:
+        """Run events until predicate() is True or max_ms elapses."""
+        if predicate():
+            return True
+        deadline = self.now_ms + max_ms
+        while self._queue and self._queue[0][0].deliver_at_ms <= deadline:
+            self.step_one()
+            if predicate():
+                return True
+        return False
