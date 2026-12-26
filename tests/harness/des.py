@@ -19,7 +19,10 @@ from raft.core import (
     RaftConfig,
     RaftCore,
     RaftEvent,
+    ReadBarrierEvent,
+    ReadBarrierReadyEffect,
     RejectProposalEffect,
+    RejectReadBarrierEffect,
     ResetElectionTimerEffect,
     ResetHeartbeatTimerEffect,
     RpcReceivedEvent,
@@ -135,11 +138,14 @@ class SimulatedCluster:
         self._queue: list[tuple[_ScheduledEvent, NodeId, RaftEvent]] = []
         self._seq: int = 0
         self._next_proposal_id: int = 0
+        self._next_barrier_id: int = 0
         self.sent_messages: list[CapturedRpc] = []
         self.monitor = RaftInvariantMonitor()
         self.applied_logs: dict[NodeId, list[LogEntry]] = {nid: [] for nid in self.node_ids}
         self.committed_proposals: dict[int, tuple[LogIndex, Term]] = {}
         self.rejected_proposals: dict[int, tuple[str, NodeId | None]] = {}
+        self.ready_read_barriers: dict[int, tuple[LogIndex, LogIndex]] = {}
+        self.rejected_read_barriers: dict[int, tuple[str, NodeId | None]] = {}
 
         for nid in self.node_ids:
             self._nodes[nid] = self._make_core(nid)
@@ -243,6 +249,23 @@ class SimulatedCluster:
         assert leader is not None, "Expected a single elected leader"
         return self.submit(leader, command)
 
+    def read_barrier(self, node_id: NodeId) -> int:
+        """Schedule a ReadBarrierEvent on node_id and return its barrier_id."""
+        self._next_barrier_id += 1
+        barrier_id = self._next_barrier_id
+        self._schedule(
+            self.now_ms,
+            node_id,
+            ReadBarrierEvent(now_ms=self.now_ms, barrier_id=barrier_id),
+        )
+        return barrier_id
+
+    def read_barrier_on_leader(self) -> int:
+        """Schedule a ReadBarrierEvent on the current single leader."""
+        leader = self.single_leader()
+        assert leader is not None, "Expected a single elected leader"
+        return self.read_barrier(leader)
+
     def applied_log(self, node_id: NodeId) -> tuple[LogEntry, ...]:
         """Return all entries applied by node_id since its last start/restart."""
         return tuple(self.applied_logs[node_id])
@@ -285,6 +308,16 @@ class SimulatedCluster:
         effects = core.step(raw_event)
         self.monitor.check_step_effects(target, effects)
 
+        # Verify ApplyEntriesEffect always precedes ReadBarrierReadyEffect in a step.
+        seen_ready = False
+        for eff in effects:
+            if isinstance(eff, ReadBarrierReadyEffect):
+                seen_ready = True
+            elif isinstance(eff, ApplyEntriesEffect) and seen_ready:
+                raise AssertionError(
+                    "ApplyEntriesEffect emitted after ReadBarrierReadyEffect in same step"
+                )
+
         for effect in effects:
             match effect:
                 case PersistEffect():
@@ -296,6 +329,16 @@ class SimulatedCluster:
                     self.committed_proposals[effect.proposal_id] = (effect.index, effect.term)
                 case RejectProposalEffect():
                     self.rejected_proposals[effect.proposal_id] = (
+                        effect.reason,
+                        effect.leader_id,
+                    )
+                case ReadBarrierReadyEffect():
+                    self.ready_read_barriers[effect.barrier_id] = (
+                        effect.index,
+                        effect.last_command_index,
+                    )
+                case RejectReadBarrierEffect():
+                    self.rejected_read_barriers[effect.barrier_id] = (
                         effect.reason,
                         effect.leader_id,
                     )

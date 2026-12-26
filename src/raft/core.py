@@ -177,6 +177,24 @@ class RejectProposalEffect:
     leader_id: NodeId | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ReadBarrierReadyEffect:
+    """Notify runtime that a read barrier committed and all prior commands applied."""
+
+    barrier_id: int
+    index: LogIndex
+    last_command_index: LogIndex
+
+
+@dataclass(frozen=True, slots=True)
+class RejectReadBarrierEffect:
+    """Notify runtime that a read barrier was rejected or lost leadership."""
+
+    barrier_id: int
+    reason: Literal["not_leader", "leadership_lost"]
+    leader_id: NodeId | None = None
+
+
 RaftEffect = (
     PersistEffect
     | SendRpcEffect
@@ -187,6 +205,8 @@ RaftEffect = (
     | ApplyEntriesEffect
     | ProposalCommittedEffect
     | RejectProposalEffect
+    | ReadBarrierReadyEffect
+    | RejectReadBarrierEffect
 )
 
 
@@ -239,6 +259,8 @@ class RaftCore:
         self._votes_granted: set[NodeId] = set()
         self._pre_votes_granted: set[NodeId] = set()
         self._pending_proposals: dict[LogIndex, tuple[Term, int]] = {}
+        self._pending_read_barriers: dict[LogIndex, tuple[Term, int]] = {}
+        self._last_applied_command_index: LogIndex = 0
 
         self._election_timer_id: int = 0
         self._heartbeat_timer_id: int = 0
@@ -334,7 +356,7 @@ class RaftCore:
             case ClientProposalEvent():
                 self._handle_client_proposal(event, effects)
             case ReadBarrierEvent():
-                raise NotImplementedError("Read barriers arrive in Slice 3")
+                self._handle_read_barrier(event, effects)
         return effects
 
     # --- Internal helpers ---
@@ -418,6 +440,16 @@ class RaftCore:
                         )
                     )
                 self._pending_proposals.clear()
+            if self._pending_read_barriers:
+                for _, barrier_id in self._pending_read_barriers.values():
+                    effects.append(
+                        RejectReadBarrierEffect(
+                            barrier_id=barrier_id,
+                            reason="leadership_lost",
+                            leader_id=leader_id,
+                        )
+                    )
+                self._pending_read_barriers.clear()
         return dirty
 
     def _start_pre_vote(self, effects: list[RaftEffect]) -> None:
@@ -552,6 +584,8 @@ class RaftCore:
         self._last_applied = self._commit_index
         effects.append(ApplyEntriesEffect(entries=to_apply))
         for entry in to_apply:
+            if entry.kind is EntryKind.COMMAND:
+                self._last_applied_command_index = entry.index
             pending = self._pending_proposals.pop(entry.index, None)
             if pending is not None:
                 expected_term, proposal_id = pending
@@ -571,6 +605,54 @@ class RaftCore:
                             leader_id=self._leader_id,
                         )
                     )
+            pending_barrier = self._pending_read_barriers.pop(entry.index, None)
+            if pending_barrier is not None:
+                expected_term, barrier_id = pending_barrier
+                if expected_term == entry.term:
+                    effects.append(
+                        ReadBarrierReadyEffect(
+                            barrier_id=barrier_id,
+                            index=entry.index,
+                            last_command_index=self._last_applied_command_index,
+                        )
+                    )
+                else:
+                    effects.append(
+                        RejectReadBarrierEffect(
+                            barrier_id=barrier_id,
+                            reason="leadership_lost",
+                            leader_id=self._leader_id,
+                        )
+                    )
+
+    def _handle_read_barrier(
+        self,
+        event: ReadBarrierEvent,
+        effects: list[RaftEffect],
+    ) -> None:
+        if self._role is not Role.LEADER:
+            effects.append(
+                RejectReadBarrierEffect(
+                    barrier_id=event.barrier_id,
+                    reason="not_leader",
+                    leader_id=self._leader_id,
+                )
+            )
+            return
+
+        entry = LogEntry(
+            index=self._last_log_index() + 1,
+            term=self._current_term,
+            kind=EntryKind.NOOP,
+        )
+        self._log.append(entry)
+        self._pending_read_barriers[entry.index] = (entry.term, event.barrier_id)
+        effects.insert(0, PersistEffect(entries=(entry,)))
+
+        if self._quorum() == 1:
+            self._maybe_advance_commit_index(effects)
+            return
+        self._send_append_entries_to_all(effects)
 
     def _handle_client_proposal(
         self,
