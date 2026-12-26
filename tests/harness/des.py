@@ -12,6 +12,8 @@ from raft.core import (
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
     ClientProposalEvent,
+    ConfigChangeCommittedEffect,
+    ConfigChangeEvent,
     ElectionTimeoutEvent,
     HeartbeatTimeoutEvent,
     InstallSnapshotEffect,
@@ -22,6 +24,7 @@ from raft.core import (
     RaftEvent,
     ReadBarrierEvent,
     ReadBarrierReadyEffect,
+    RejectConfigChangeEffect,
     RejectProposalEffect,
     RejectReadBarrierEffect,
     ResetElectionTimerEffect,
@@ -153,6 +156,7 @@ class SimulatedCluster:
         self._seq: int = 0
         self._next_proposal_id: int = 0
         self._next_barrier_id: int = 0
+        self._next_change_id: int = 0
         self.sent_messages: list[CapturedRpc] = []
         self.monitor = RaftInvariantMonitor()
         self.applied_logs: dict[NodeId, list[LogEntry]] = {nid: [] for nid in self.node_ids}
@@ -160,7 +164,10 @@ class SimulatedCluster:
         self.rejected_proposals: dict[int, tuple[str, NodeId | None]] = {}
         self.ready_read_barriers: dict[int, tuple[LogIndex, LogIndex]] = {}
         self.rejected_read_barriers: dict[int, tuple[str, NodeId | None]] = {}
+        self.committed_config_changes: dict[int, tuple[LogIndex, Term, tuple[NodeId, ...]]] = {}
+        self.rejected_config_changes: dict[int, tuple[str, NodeId | None]] = {}
         self.installed_snapshots: dict[NodeId, list[Snapshot]] = {nid: [] for nid in self.node_ids}
+        self._joined_nodes: set[NodeId] = set()
 
         for nid in self.node_ids:
             self._nodes[nid] = self._make_core(nid)
@@ -177,7 +184,69 @@ class SimulatedCluster:
             config=self._configs[node_id],
             persisted=self._storages[node_id].load(),
             rng=node_rng,
+            join=node_id in self._joined_nodes,
         )
+
+    def spawn_joining_node(
+        self,
+        node_id: NodeId,
+        raft_config: RaftConfig | None = None,
+    ) -> None:
+        """Dynamically spin up a brand-new non-voting node ready to be added via add_server."""
+        if node_id in self._nodes:
+            raise ValueError(f"Node {node_id!r} already exists in cluster")
+        existing_peers = self.node_ids
+        self.node_ids = (*self.node_ids, node_id)
+        self._configs[node_id] = raft_config if raft_config is not None else RaftConfig()
+        self._storages[node_id] = SimStorage()
+        self._joined_nodes.add(node_id)
+        self.applied_logs[node_id] = []
+        self.installed_snapshots[node_id] = []
+        node_rng = random.Random(self._base_rng.randrange(1 << 62))
+        self._nodes[node_id] = RaftCore(
+            node_id=node_id,
+            peers=existing_peers,
+            config=self._configs[node_id],
+            persisted=self._storages[node_id].load(),
+            rng=node_rng,
+            join=True,
+        )
+        self._up[node_id] = True
+        self._active_election_timer[node_id] = None
+        self._active_heartbeat_timer[node_id] = None
+        self._schedule(self.now_ms, node_id, StartEvent(now_ms=self.now_ms))
+
+    def add_server(self, node_id: NodeId, target_node_id: NodeId) -> int:
+        """Schedule ConfigChangeEvent(action='add') on node_id."""
+        self._next_change_id += 1
+        cid = self._next_change_id
+        self._schedule(
+            self.now_ms,
+            node_id,
+            ConfigChangeEvent(
+                now_ms=self.now_ms,
+                change_id=cid,
+                action="add",
+                target_node_id=target_node_id,
+            ),
+        )
+        return cid
+
+    def remove_server(self, node_id: NodeId, target_node_id: NodeId) -> int:
+        """Schedule ConfigChangeEvent(action='remove') on node_id."""
+        self._next_change_id += 1
+        cid = self._next_change_id
+        self._schedule(
+            self.now_ms,
+            node_id,
+            ConfigChangeEvent(
+                now_ms=self.now_ms,
+                change_id=cid,
+                action="remove",
+                target_node_id=target_node_id,
+            ),
+        )
+        return cid
 
     def _schedule(self, deliver_at_ms: int, target: NodeId, event: RaftEvent) -> None:
         self._seq += 1
@@ -370,6 +439,17 @@ class SimulatedCluster:
                     )
                 case RejectReadBarrierEffect():
                     self.rejected_read_barriers[effect.barrier_id] = (
+                        effect.reason,
+                        effect.leader_id,
+                    )
+                case ConfigChangeCommittedEffect():
+                    self.committed_config_changes[effect.change_id] = (
+                        effect.index,
+                        effect.term,
+                        effect.voters,
+                    )
+                case RejectConfigChangeEffect():
+                    self.rejected_config_changes[effect.change_id] = (
                         effect.reason,
                         effect.leader_id,
                     )

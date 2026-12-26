@@ -5,6 +5,8 @@ from raft.core import (
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
     ClientProposalEvent,
+    ConfigChangeCommittedEffect,
+    ConfigChangeEvent,
     ElectionTimeoutEvent,
     HeartbeatTimeoutEvent,
     InstallSnapshotEffect,
@@ -16,6 +18,7 @@ from raft.core import (
     RaftEvent,
     ReadBarrierEvent,
     ReadBarrierReadyEffect,
+    RejectConfigChangeEffect,
     RejectProposalEffect,
     RejectReadBarrierEffect,
     ResetElectionTimerEffect,
@@ -24,6 +27,8 @@ from raft.core import (
     SendRpcEffect,
     StartEvent,
     TakeSnapshotEvent,
+    decode_voters,
+    encode_voters,
 )
 from raft.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
 from raft.node import RaftNode
@@ -33,6 +38,7 @@ from raft.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     ApplyResult,
+    ConfigChangeError,
     EntryKind,
     HardState,
     InstallSnapshotRequest,
@@ -64,6 +70,9 @@ __all__ = [
     "CancelElectionTimerEffect",
     "CancelHeartbeatTimerEffect",
     "ClientProposalEvent",
+    "ConfigChangeCommittedEffect",
+    "ConfigChangeError",
+    "ConfigChangeEvent",
     "ElectionTimeoutEvent",
     "EntryKind",
     "FileWalStorage",
@@ -93,6 +102,7 @@ __all__ = [
     "RaftNodeProtocol",
     "ReadBarrierEvent",
     "ReadBarrierReadyEffect",
+    "RejectConfigChangeEffect",
     "RejectProposalEffect",
     "RejectReadBarrierEffect",
     "RequestVoteRequest",
@@ -111,4 +121,6 @@ __all__ = [
     "Term",
     "Transport",
     "WalCorruptionError",
+    "decode_voters",
+    "encode_voters",
 ]

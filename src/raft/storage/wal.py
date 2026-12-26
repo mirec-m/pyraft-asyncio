@@ -109,6 +109,7 @@ def _encode_snapshot(snap: Snapshot) -> bytes:
             "last_included_index": snap.last_included_index,
             "last_included_term": snap.last_included_term,
             "data": base64.b64encode(snap.data).decode("ascii"),
+            "voters": list(snap.voters),
         },
         separators=(",", ":"),
         sort_keys=True,
@@ -133,6 +134,7 @@ def _decode_snapshot(raw: bytes) -> Snapshot:
         idx = obj["last_included_index"]
         term = obj["last_included_term"]
         data = base64.b64decode(obj["data"].encode("ascii"), validate=True)
+        raw_voters = obj.get("voters", [])
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,
@@ -145,7 +147,14 @@ def _decode_snapshot(raw: bytes) -> Snapshot:
         raise WalCorruptionError("Snapshot payload is malformed") from exc
     if type(idx) is not int or type(term) is not int:
         raise WalCorruptionError("Snapshot index/term must be ints")
-    return Snapshot(last_included_index=idx, last_included_term=term, data=data)
+    if not isinstance(raw_voters, list) or not all(isinstance(v, str) for v in raw_voters):
+        raise WalCorruptionError("Snapshot voters must be a list of str")
+    return Snapshot(
+        last_included_index=idx,
+        last_included_term=term,
+        data=data,
+        voters=tuple(raw_voters),
+    )
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -267,6 +276,8 @@ class FileWalStorage(Storage):
         # Drop any WAL entries already covered by snapshot.dat (crash between snap & WAL rewrite).
         if snapshot is not None:
             entries = [e for e in entries if e.index > snapshot.last_included_index]
+            if snapshot.last_included_term > hard_state.current_term:
+                hard_state = HardState(current_term=snapshot.last_included_term, voted_for=None)
 
         self._cached_hard_state = hard_state
         self._cached_entries = list(entries)

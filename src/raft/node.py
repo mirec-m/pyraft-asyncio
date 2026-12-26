@@ -12,6 +12,8 @@ from raft.core import (
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
     ClientProposalEvent,
+    ConfigChangeCommittedEffect,
+    ConfigChangeEvent,
     ElectionTimeoutEvent,
     HeartbeatTimeoutEvent,
     InstallSnapshotEffect,
@@ -22,6 +24,7 @@ from raft.core import (
     RaftEvent,
     ReadBarrierEvent,
     ReadBarrierReadyEffect,
+    RejectConfigChangeEffect,
     RejectProposalEffect,
     RejectReadBarrierEffect,
     ResetElectionTimerEffect,
@@ -34,6 +37,7 @@ from raft.core import (
 from raft.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
 from raft.types import (
     ApplyResult,
+    ConfigChangeError,
     EntryKind,
     LeadershipLostError,
     LogIndex,
@@ -68,6 +72,8 @@ class RaftNode(RaftNodeProtocol):
         transport: Transport,
         config: RaftConfig | None = None,
         rng: random.Random | None = None,
+        *,
+        join: bool = False,
     ) -> None:
         self.node_id = node_id
         self.peers = tuple(peers)
@@ -76,6 +82,7 @@ class RaftNode(RaftNodeProtocol):
         self.transport = transport
         self._config = config if config is not None else RaftConfig()
         self._rng = rng
+        self._join = join
 
         self._core: RaftCore | None = None
         self._inbox: asyncio.Queue[RaftEvent | asyncio.Future[Snapshot | None] | None] = (
@@ -90,8 +97,10 @@ class RaftNode(RaftNodeProtocol):
 
         self._next_proposal_id: int = 0
         self._next_barrier_id: int = 0
+        self._next_change_id: int = 0
         self._proposal_waiters: dict[int, asyncio.Future[ApplyResult]] = {}
         self._barrier_waiters: dict[int, asyncio.Future[LogIndex]] = {}
+        self._config_waiters: dict[int, asyncio.Future[tuple[NodeId, ...]]] = {}
         self._applied_results: dict[LogIndex, bytes] = {}
 
     async def start(self) -> None:
@@ -110,6 +119,7 @@ class RaftNode(RaftNodeProtocol):
             config=self._config,
             persisted=persisted,
             rng=self._rng,
+            join=self._join,
         )
         self._inbox = asyncio.Queue()
         self._running = True
@@ -161,6 +171,43 @@ class RaftNode(RaftNodeProtocol):
         except TimeoutError as exc:
             self._barrier_waiters.pop(barrier_id, None)
             raise ProposalTimeoutError(f"Read barrier {barrier_id} timed out") from exc
+
+    async def add_server(self, node_id: NodeId, timeout: float | None = None) -> tuple[NodeId, ...]:
+        """Add a single voting member to the cluster (Ongaro Dissertation §4.1)."""
+        return await self._submit_config_change("add", node_id, timeout=timeout)
+
+    async def remove_server(
+        self, node_id: NodeId, timeout: float | None = None
+    ) -> tuple[NodeId, ...]:
+        """Remove a single voting member from the cluster (Ongaro Dissertation §4.1)."""
+        return await self._submit_config_change("remove", node_id, timeout=timeout)
+
+    async def _submit_config_change(
+        self,
+        action: str,
+        target_node_id: NodeId,
+        *,
+        timeout: float | None,
+    ) -> tuple[NodeId, ...]:
+        if not self._running or self._loop is None:
+            raise NodeStoppedError(f"Node {self.node_id!r} is stopped")
+        self._next_change_id += 1
+        change_id = self._next_change_id
+        fut: asyncio.Future[tuple[NodeId, ...]] = self._loop.create_future()
+        self._config_waiters[change_id] = fut
+        self._inbox.put_nowait(
+            ConfigChangeEvent(
+                now_ms=_now_ms(),
+                change_id=change_id,
+                action="add" if action == "add" else "remove",
+                target_node_id=target_node_id,
+            )
+        )
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except TimeoutError as exc:
+            self._config_waiters.pop(change_id, None)
+            raise ProposalTimeoutError(f"Config change {change_id} timed out") from exc
 
     async def compact_log(self) -> Snapshot | None:
         """Take an on-demand snapshot of all applied entries through the actor loop."""
@@ -217,6 +264,10 @@ class RaftNode(RaftNodeProtocol):
             if not b_fut.done():
                 b_fut.set_exception(exc)
         self._barrier_waiters.clear()
+        for c_fut in self._config_waiters.values():
+            if not c_fut.done():
+                c_fut.set_exception(exc)
+        self._config_waiters.clear()
         self._applied_results.clear()
 
     async def _run_compaction(self) -> Snapshot | None:
@@ -331,6 +382,21 @@ class RaftNode(RaftNodeProtocol):
                                 else LeadershipLostError(leader_id=effect.leader_id)
                             )
                             b_waiter.set_exception(b_err)
+                    case ConfigChangeCommittedEffect():
+                        c_waiter = self._config_waiters.pop(effect.change_id, None)
+                        if c_waiter is not None and not c_waiter.done():
+                            c_waiter.set_result(effect.voters)
+                    case RejectConfigChangeEffect():
+                        c_waiter = self._config_waiters.pop(effect.change_id, None)
+                        if c_waiter is not None and not c_waiter.done():
+                            c_err: Exception
+                            if effect.reason == "not_leader":
+                                c_err = NotLeaderError(leader_id=effect.leader_id)
+                            elif effect.reason == "leadership_lost":
+                                c_err = LeadershipLostError(leader_id=effect.leader_id)
+                            else:
+                                c_err = ConfigChangeError(effect.reason)
+                            c_waiter.set_exception(c_err)
 
             threshold = self._config.snapshot_threshold_entries
             if (

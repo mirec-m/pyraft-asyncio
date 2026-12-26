@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -111,6 +112,16 @@ class TakeSnapshotEvent:
     data: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class ConfigChangeEvent:
+    """Single-server membership change request (Ongaro Dissertation §4.1)."""
+
+    now_ms: int
+    change_id: int
+    action: Literal["add", "remove"]
+    target_node_id: NodeId
+
+
 RaftEvent = (
     StartEvent
     | ElectionTimeoutEvent
@@ -119,6 +130,7 @@ RaftEvent = (
     | ClientProposalEvent
     | ReadBarrierEvent
     | TakeSnapshotEvent
+    | ConfigChangeEvent
 )
 
 
@@ -219,6 +231,36 @@ class InstallSnapshotEffect:
     snapshot: Snapshot
 
 
+@dataclass(frozen=True, slots=True)
+class ConfigChangeCommittedEffect:
+    """Notify runtime that a single-server membership change has committed."""
+
+    change_id: int
+    index: LogIndex
+    term: Term
+    voters: tuple[NodeId, ...]
+
+
+ConfigRejectReason = Literal[
+    "not_leader",
+    "leadership_lost",
+    "no_current_term_commit",
+    "config_change_in_progress",
+    "already_member",
+    "not_member",
+    "cannot_remove_last_member",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class RejectConfigChangeEffect:
+    """Notify runtime that a membership change was rejected."""
+
+    change_id: int
+    reason: ConfigRejectReason
+    leader_id: NodeId | None = None
+
+
 RaftEffect = (
     PersistEffect
     | SendRpcEffect
@@ -232,7 +274,22 @@ RaftEffect = (
     | ReadBarrierReadyEffect
     | RejectReadBarrierEffect
     | InstallSnapshotEffect
+    | ConfigChangeCommittedEffect
+    | RejectConfigChangeEffect
 )
+
+
+def encode_voters(voters: Sequence[NodeId]) -> bytes:
+    """Encode sorted unique voting member IDs for EntryKind.CONFIG log entries."""
+    return json.dumps(sorted(set(voters)), separators=(",", ":")).encode("utf-8")
+
+
+def decode_voters(data: bytes) -> tuple[NodeId, ...]:
+    """Decode voting member IDs from an EntryKind.CONFIG log entry."""
+    raw = json.loads(data.decode("utf-8"))
+    if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
+        raise ValueError("Invalid CONFIG entry payload")
+    return tuple(sorted(set(raw)))
 
 
 class RaftCore:
@@ -245,6 +302,8 @@ class RaftCore:
         config: RaftConfig | None = None,
         persisted: PersistedState | None = None,
         rng: random.Random | None = None,
+        *,
+        join: bool = False,
     ) -> None:
         peer_tuple = tuple(peers)
         if node_id in peer_tuple:
@@ -253,7 +312,11 @@ class RaftCore:
             raise ValueError("peers must contain unique node IDs")
 
         self._node_id = node_id
-        self._peers = peer_tuple
+        self._initial_voters: tuple[NodeId, ...] = (
+            tuple(sorted(peer_tuple)) if join else tuple(sorted((*peer_tuple, node_id)))
+        )
+        self._voters: tuple[NodeId, ...] = self._initial_voters
+        self._peers: tuple[NodeId, ...] = tuple(v for v in self._voters if v != self._node_id)
         self._config = config if config is not None else RaftConfig()
         self._rng = rng if rng is not None else random.Random()
 
@@ -301,13 +364,17 @@ class RaftCore:
         self._pre_votes_granted: set[NodeId] = set()
         self._pending_proposals: dict[LogIndex, tuple[Term, int]] = {}
         self._pending_read_barriers: dict[LogIndex, tuple[Term, int]] = {}
+        self._pending_config_changes: dict[LogIndex, tuple[Term, int, tuple[NodeId, ...]]] = {}
         self._last_applied_command_index: LogIndex = snap_idx
+        self._latest_config_index: LogIndex = 0
+        self._committed_in_current_term: bool = False
         self._incoming_snapshot_meta: tuple[LogIndex, Term] | None = None
         self._incoming_snapshot_buf: bytearray = bytearray()
 
         self._election_timer_id: int = 0
         self._heartbeat_timer_id: int = 0
         self._last_leader_contact_ms: int | None = None
+        self._recompute_config_from_log()
 
     @property
     def node_id(self) -> NodeId:
@@ -316,6 +383,10 @@ class RaftCore:
     @property
     def peers(self) -> tuple[NodeId, ...]:
         return self._peers
+
+    @property
+    def voters(self) -> tuple[NodeId, ...]:
+        return self._voters
 
     @property
     def config(self) -> RaftConfig:
@@ -390,6 +461,7 @@ class RaftCore:
             last_log_term=last.term,
             snapshot_index=self._log[0].index,
             snapshot_term=self._log[0].term,
+            voters=self._voters,
         )
 
     def step(self, event: RaftEvent) -> list[RaftEffect]:
@@ -399,7 +471,11 @@ class RaftCore:
             case StartEvent():
                 self._arm_election_timer(effects)
             case ElectionTimeoutEvent():
-                if event.timer_id == self._election_timer_id and self._role is not Role.LEADER:
+                if (
+                    event.timer_id == self._election_timer_id
+                    and self._role is not Role.LEADER
+                    and self._node_id in self._voters
+                ):
                     if self._config.pre_vote and self._peers:
                         self._start_pre_vote(effects)
                     else:
@@ -416,6 +492,8 @@ class RaftCore:
                 self._handle_read_barrier(event, effects)
             case TakeSnapshotEvent():
                 self._handle_take_snapshot(event, effects)
+            case ConfigChangeEvent():
+                self._handle_config_change(event, effects)
         return effects
 
     # --- Internal helpers ---
@@ -445,7 +523,47 @@ class RaftCore:
         return self._log[-1].term
 
     def _quorum(self) -> int:
-        return (len(self._peers) + 1) // 2 + 1
+        return len(self._voters) // 2 + 1
+
+    def _voters_at(self, target_index: LogIndex) -> tuple[NodeId, ...]:
+        """Compute active voters as of target_index (used for snapshots and log recompute)."""
+        if self._snapshot is not None and self._snapshot.voters:
+            voters = self._snapshot.voters
+        else:
+            voters = self._initial_voters
+        for entry in self._log[1:]:
+            if entry.index > target_index:
+                break
+            if entry.kind is EntryKind.CONFIG:
+                voters = decode_voters(entry.command)
+        return voters
+
+    def _recompute_config_from_log(self) -> None:
+        """Activate the latest configuration in the log (immediate on append/truncation)."""
+        if self._snapshot is not None and self._snapshot.voters:
+            voters = self._snapshot.voters
+            cfg_idx = self._snapshot_index()
+        else:
+            voters = self._initial_voters
+            cfg_idx = 0
+        for entry in self._log[1:]:
+            if entry.kind is EntryKind.CONFIG:
+                voters = decode_voters(entry.command)
+                cfg_idx = entry.index
+        self._voters = voters
+        self._peers = tuple(v for v in voters if v != self._node_id)
+        self._latest_config_index = cfg_idx
+
+        if self._role is Role.LEADER:
+            next_idx = self._last_log_index() + 1
+            for peer in self._peers:
+                if peer not in self._next_index:
+                    self._next_index[peer] = next_idx
+                    self._match_index[peer] = 0
+            for obsolete in list(self._next_index):
+                if obsolete not in self._peers:
+                    del self._next_index[obsolete]
+                    self._match_index.pop(obsolete, None)
 
     def _is_log_up_to_date(self, last_log_index: LogIndex, last_log_term: Term) -> bool:
         """Raft §5.4.1 log up-to-dateness check."""
@@ -504,6 +622,7 @@ class RaftCore:
         self._pre_voting = False
         self._votes_granted.clear()
         self._pre_votes_granted.clear()
+        self._committed_in_current_term = False
         if was_leader:
             self._heartbeat_timer_id += 1
             effects.append(CancelHeartbeatTimerEffect())
@@ -527,6 +646,16 @@ class RaftCore:
                         )
                     )
                 self._pending_read_barriers.clear()
+            if self._pending_config_changes:
+                for _, change_id, _ in self._pending_config_changes.values():
+                    effects.append(
+                        RejectConfigChangeEffect(
+                            change_id=change_id,
+                            reason="leadership_lost",
+                            leader_id=leader_id,
+                        )
+                    )
+                self._pending_config_changes.clear()
         return dirty
 
     def _start_pre_vote(self, effects: list[RaftEffect]) -> None:
@@ -587,6 +716,7 @@ class RaftCore:
         self._pre_voting = False
         self._votes_granted.clear()
         self._pre_votes_granted.clear()
+        self._committed_in_current_term = False
         self._last_leader_contact_ms = now_ms
 
         next_idx = self._last_log_index() + 1
@@ -634,6 +764,7 @@ class RaftCore:
                 offset=0,
                 data=self._snapshot.data,
                 done=True,
+                voters=self._snapshot.voters,
             )
             effects.append(SendRpcEffect(peer_id=peer, message=snap_req))
             return
@@ -658,12 +789,16 @@ class RaftCore:
     def _maybe_advance_commit_index(self, effects: list[RaftEffect]) -> bool:
         """Advance commit_index only for entries from current_term (Figure 8 rule)."""
         quorum = self._quorum()
+        self_vote = 1 if self._node_id in self._voters else 0
         for n in range(self._last_log_index(), self._commit_index, -1):
             if self._term_at(n) != self._current_term:
                 continue
-            replicated = 1 + sum(1 for peer in self._peers if self._match_index[peer] >= n)
+            replicated = self_vote + sum(
+                1 for peer in self._peers if self._match_index.get(peer, 0) >= n
+            )
             if replicated >= quorum:
                 self._commit_index = n
+                self._committed_in_current_term = True
                 self._apply_committed(effects)
                 return True
         return False
@@ -713,6 +848,26 @@ class RaftCore:
                     effects.append(
                         RejectReadBarrierEffect(
                             barrier_id=barrier_id,
+                            reason="leadership_lost",
+                            leader_id=self._leader_id,
+                        )
+                    )
+            pending_cfg = self._pending_config_changes.pop(entry.index, None)
+            if pending_cfg is not None:
+                expected_term, change_id, voters = pending_cfg
+                if expected_term == entry.term:
+                    effects.append(
+                        ConfigChangeCommittedEffect(
+                            change_id=change_id,
+                            index=entry.index,
+                            term=entry.term,
+                            voters=voters,
+                        )
+                    )
+                else:
+                    effects.append(
+                        RejectConfigChangeEffect(
+                            change_id=change_id,
                             reason="leadership_lost",
                             leader_id=self._leader_id,
                         )
@@ -788,30 +943,102 @@ class RaftCore:
         if idx > self._last_applied:
             raise ValueError(f"Cannot snapshot beyond last_applied: {idx} > {self._last_applied}")
         snap_term = self._term_at(idx)
-        snap = Snapshot(last_included_index=idx, last_included_term=snap_term, data=event.data)
+        voters_at_idx = self._voters_at(idx)
+        snap = Snapshot(
+            last_included_index=idx,
+            last_included_term=snap_term,
+            data=event.data,
+            voters=voters_at_idx,
+        )
         tail = self._log[self._offset(idx) + 1 :]
         self._log = [LogEntry(index=idx, term=snap_term, kind=EntryKind.NOOP), *tail]
         self._snapshot = snap
         effects.insert(0, PersistEffect(snapshot=snap))
 
-    def _handle_take_snapshot(
+    def _handle_config_change(
         self,
-        event: TakeSnapshotEvent,
+        event: ConfigChangeEvent,
         effects: list[RaftEffect],
     ) -> None:
-        idx = event.last_included_index
-        if idx <= self._snapshot_index():
-            return
-        if idx > self._last_applied:
-            raise ValueError(
-                f"Cannot snapshot beyond last_applied: {idx} > {self._last_applied}"
+        """Process single-server AddServer/RemoveServer per Dissertation §4.1 + 2015 Erratum."""
+        if self._role is not Role.LEADER:
+            effects.append(
+                RejectConfigChangeEffect(
+                    change_id=event.change_id,
+                    reason="not_leader",
+                    leader_id=self._leader_id,
+                )
             )
-        snap_term = self._term_at(idx)
-        snap = Snapshot(last_included_index=idx, last_included_term=snap_term, data=event.data)
-        tail = self._log[self._offset(idx) + 1 :]
-        self._log = [LogEntry(index=idx, term=snap_term, kind=EntryKind.NOOP), *tail]
-        self._snapshot = snap
-        effects.insert(0, PersistEffect(snapshot=snap))
+            return
+        if not self._committed_in_current_term:
+            effects.append(
+                RejectConfigChangeEffect(
+                    change_id=event.change_id,
+                    reason="no_current_term_commit",
+                    leader_id=self._node_id,
+                )
+            )
+            return
+        if self._latest_config_index > self._commit_index:
+            effects.append(
+                RejectConfigChangeEffect(
+                    change_id=event.change_id,
+                    reason="config_change_in_progress",
+                    leader_id=self._node_id,
+                )
+            )
+            return
+
+        target = event.target_node_id
+        if event.action == "add":
+            if target in self._voters:
+                effects.append(
+                    RejectConfigChangeEffect(
+                        change_id=event.change_id,
+                        reason="already_member",
+                        leader_id=self._node_id,
+                    )
+                )
+                return
+            new_voters = tuple(sorted((*self._voters, target)))
+        else:
+            if target not in self._voters:
+                effects.append(
+                    RejectConfigChangeEffect(
+                        change_id=event.change_id,
+                        reason="not_member",
+                        leader_id=self._node_id,
+                    )
+                )
+                return
+            if len(self._voters) <= 1:
+                effects.append(
+                    RejectConfigChangeEffect(
+                        change_id=event.change_id,
+                        reason="cannot_remove_last_member",
+                        leader_id=self._node_id,
+                    )
+                )
+                return
+            new_voters = tuple(v for v in self._voters if v != target)
+
+        entry = LogEntry(
+            index=self._last_log_index() + 1,
+            term=self._current_term,
+            kind=EntryKind.CONFIG,
+            command=encode_voters(new_voters),
+        )
+        self._log.append(entry)
+        self._pending_config_changes[entry.index] = (entry.term, event.change_id, new_voters)
+        self._recompute_config_from_log()
+        effects.insert(0, PersistEffect(entries=(entry,)))
+
+        if self._maybe_advance_commit_index(effects):
+            self._send_append_entries_to_all(effects)
+            if self._role is Role.LEADER and self._node_id not in self._voters:
+                self._become_follower(self._current_term, leader_id=None, effects=effects)
+            return
+        self._send_append_entries_to_all(effects)
 
     # --- RPC handlers ---
 
@@ -845,7 +1072,7 @@ class RaftCore:
     ) -> None:
         if req.pre_vote:
             # Never mutate current_term, voted_for, or persist on Pre-Vote (§9.6).
-            if self._has_recent_leader(now_ms):
+            if self._node_id not in self._voters or self._has_recent_leader(now_ms):
                 grant = False
             else:
                 term_ok = req.term > self._current_term or (
@@ -882,7 +1109,9 @@ class RaftCore:
         if req.term > self._current_term:
             dirty = self._become_follower(req.term, leader_id=None, effects=effects)
 
-        can_vote = self._voted_for is None or self._voted_for == req.candidate_id
+        can_vote = self._node_id in self._voters and (
+            self._voted_for is None or self._voted_for == req.candidate_id
+        )
         up_to_date = self._is_log_up_to_date(req.last_log_index, req.last_log_term)
         grant = can_vote and up_to_date
 
@@ -921,7 +1150,7 @@ class RaftCore:
             return
 
         if resp.pre_vote:
-            if not self._pre_voting or not resp.vote_granted:
+            if not self._pre_voting or not resp.vote_granted or sender not in self._voters:
                 return
             self._pre_votes_granted.add(sender)
             if len(self._pre_votes_granted) >= self._quorum():
@@ -930,7 +1159,7 @@ class RaftCore:
 
         if resp.term < self._current_term or self._role is not Role.CANDIDATE:
             return
-        if not resp.vote_granted:
+        if not resp.vote_granted or sender not in self._voters:
             return
 
         self._votes_granted.add(sender)
@@ -1039,6 +1268,8 @@ class RaftCore:
                 break
 
         if hs_dirty or truncate_from is not None or entries_to_append:
+            if truncate_from is not None or entries_to_append:
+                self._recompute_config_from_log()
             effects.insert(
                 0,
                 PersistEffect(
@@ -1081,6 +1312,8 @@ class RaftCore:
 
         if resp.term < self._current_term or self._role is not Role.LEADER:
             return
+        if sender not in self._next_index:
+            return
 
         if resp.success:
             if resp.match_index > self._match_index[sender]:
@@ -1091,6 +1324,9 @@ class RaftCore:
                 )
                 if self._maybe_advance_commit_index(effects):
                     self._send_append_entries_to_all(effects)
+                    # Dissertation §4.2.2: leader steps down after committing its own removal.
+                    if self._role is Role.LEADER and self._node_id not in self._voters:
+                        self._become_follower(self._current_term, leader_id=None, effects=effects)
             return
 
         # Rejection: 3-case fast backtracking (XLen / XTerm / XIndex / fallback).
@@ -1185,6 +1421,7 @@ class RaftCore:
             last_included_index=req.last_included_index,
             last_included_term=req.last_included_term,
             data=full_data,
+            voters=req.voters,
         )
 
         # Figure 13 #6/#7: retain matching suffix if present, otherwise discard entire log.
@@ -1208,6 +1445,7 @@ class RaftCore:
         self._commit_index = snap.last_included_index
         self._last_applied = snap.last_included_index
         self._last_applied_command_index = snap.last_included_index
+        self._recompute_config_from_log()
 
         effects.insert(
             0,
@@ -1241,6 +1479,8 @@ class RaftCore:
             return
 
         if resp.term < self._current_term or self._role is not Role.LEADER:
+            return
+        if sender not in self._next_index:
             return
 
         if resp.last_included_index > self._match_index[sender]:

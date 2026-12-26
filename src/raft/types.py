@@ -23,6 +23,7 @@ class EntryKind(Enum):
 
     COMMAND = "command"
     NOOP = "noop"
+    CONFIG = "config"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +51,7 @@ class Snapshot:
     last_included_index: LogIndex
     last_included_term: Term
     data: bytes
+    voters: tuple[NodeId, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +86,7 @@ class NodeStatus:
     last_log_term: Term
     snapshot_index: LogIndex = 0
     snapshot_term: Term = 0
+    voters: tuple[NodeId, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +143,7 @@ class InstallSnapshotRequest:
     offset: int
     data: bytes
     done: bool = True
+    voters: tuple[NodeId, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,3 +200,11 @@ class ProposalTimeoutError(RaftError):
 
 class NodeStoppedError(RaftError):
     """Raised when an operation is attempted on or interrupted by a stopped node."""
+
+
+class ConfigChangeError(RaftError):
+    """Raised when a dynamic membership change is rejected by Raft safety rules."""
+
+    def __init__(self, reason: str, message: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(message or f"Config change rejected: {reason}")

@@ -104,6 +104,7 @@ def encode_rpc(sender: NodeId, message: RpcMessage) -> bytes:
                 "offset": message.offset,
                 "data": base64.b64encode(message.data).decode("ascii"),
                 "done": message.done,
+                "voters": list(message.voters),
             }
         case InstallSnapshotResponse():
             body = {
@@ -191,6 +192,9 @@ def decode_rpc(data: bytes) -> tuple[NodeId, RpcMessage]:
             snap_bytes = base64.b64decode(raw_data.encode("ascii"), validate=True)
         except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
             raise ValueError("Field 'data' is not valid base64") from exc
+        raw_voters = body.get("voters", [])
+        if not isinstance(raw_voters, list) or not all(isinstance(v, str) for v in raw_voters):
+            raise ValueError("Field 'voters' must be a list of str")
         return sender, InstallSnapshotRequest(
             term=_require_int(body.get("term"), "term"),
             leader_id=_require_str(body.get("leader_id"), "leader_id"),
@@ -201,6 +205,7 @@ def decode_rpc(data: bytes) -> tuple[NodeId, RpcMessage]:
             offset=_require_int(body.get("offset"), "offset"),
             data=snap_bytes,
             done=_require_bool(body.get("done"), "done"),
+            voters=tuple(raw_voters),
         )
     if msg_type == "is_resp":
         return sender, InstallSnapshotResponse(
