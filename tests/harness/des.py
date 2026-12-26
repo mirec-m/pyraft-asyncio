@@ -11,12 +11,15 @@ from raft.core import (
     ApplyEntriesEffect,
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
+    ClientProposalEvent,
     ElectionTimeoutEvent,
     HeartbeatTimeoutEvent,
     PersistEffect,
+    ProposalCommittedEffect,
     RaftConfig,
     RaftCore,
     RaftEvent,
+    RejectProposalEffect,
     ResetElectionTimerEffect,
     ResetHeartbeatTimerEffect,
     RpcReceivedEvent,
@@ -24,13 +27,16 @@ from raft.core import (
     StartEvent,
 )
 from raft.types import (
+    EntryKind,
     HardState,
     LogEntry,
+    LogIndex,
     NodeId,
     PersistedState,
     RequestVoteResponse,
     Role,
     RpcMessage,
+    Term,
 )
 from tests.harness.invariants import NodeSnapshot, RaftInvariantMonitor
 
@@ -128,8 +134,12 @@ class SimulatedCluster:
 
         self._queue: list[tuple[_ScheduledEvent, NodeId, RaftEvent]] = []
         self._seq: int = 0
+        self._next_proposal_id: int = 0
         self.sent_messages: list[CapturedRpc] = []
         self.monitor = RaftInvariantMonitor()
+        self.applied_logs: dict[NodeId, list[LogEntry]] = {nid: [] for nid in self.node_ids}
+        self.committed_proposals: dict[int, tuple[LogIndex, Term]] = {}
+        self.rejected_proposals: dict[int, tuple[str, NodeId | None]] = {}
 
         for nid in self.node_ids:
             self._nodes[nid] = self._make_core(nid)
@@ -213,7 +223,33 @@ class SimulatedCluster:
         self._up[node_id] = True
         self._active_election_timer[node_id] = None
         self._active_heartbeat_timer[node_id] = None
+        self.applied_logs[node_id] = []
         self._schedule(self.now_ms, node_id, StartEvent(now_ms=self.now_ms))
+
+    def submit(self, node_id: NodeId, command: bytes) -> int:
+        """Schedule a ClientProposalEvent on node_id and return its proposal_id."""
+        self._next_proposal_id += 1
+        proposal_id = self._next_proposal_id
+        self._schedule(
+            self.now_ms,
+            node_id,
+            ClientProposalEvent(now_ms=self.now_ms, proposal_id=proposal_id, command=command),
+        )
+        return proposal_id
+
+    def submit_to_leader(self, command: bytes) -> int:
+        """Schedule a ClientProposalEvent on the current single leader."""
+        leader = self.single_leader()
+        assert leader is not None, "Expected a single elected leader"
+        return self.submit(leader, command)
+
+    def applied_log(self, node_id: NodeId) -> tuple[LogEntry, ...]:
+        """Return all entries applied by node_id since its last start/restart."""
+        return tuple(self.applied_logs[node_id])
+
+    def applied_commands(self, node_id: NodeId) -> list[bytes]:
+        """Return only COMMAND payloads applied by node_id in order."""
+        return [e.command for e in self.applied_logs[node_id] if e.kind is EntryKind.COMMAND]
 
     def inject_rpc(self, src: NodeId, dst: NodeId, message: RpcMessage, delay_ms: int = 0) -> None:
         """Inject an RPC directly into dst's queue (bypasses drop_rate/links)."""
@@ -255,6 +291,14 @@ class SimulatedCluster:
                     self._storages[target].apply_persist(effect)
                 case ApplyEntriesEffect():
                     self.monitor.record_applied(target, effect.entries)
+                    self.applied_logs[target].extend(effect.entries)
+                case ProposalCommittedEffect():
+                    self.committed_proposals[effect.proposal_id] = (effect.index, effect.term)
+                case RejectProposalEffect():
+                    self.rejected_proposals[effect.proposal_id] = (
+                        effect.reason,
+                        effect.leader_id,
+                    )
                 case ResetElectionTimerEffect():
                     self._active_election_timer[target] = effect.timer_id
                     fire_at = self.now_ms + effect.delay_ms

@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from raft.types import (
     AppendEntriesRequest,
@@ -32,6 +33,7 @@ class RaftConfig:
     election_timeout_max_ms: int = 300
     heartbeat_interval_ms: int = 50
     pre_vote: bool = True
+    append_noop_on_election: bool = True
 
     def __post_init__(self) -> None:
         if self.heartbeat_interval_ms <= 0:
@@ -157,6 +159,24 @@ class ApplyEntriesEffect:
     entries: tuple[LogEntry, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ProposalCommittedEffect:
+    """Notify runtime that a submitted client proposal has been committed."""
+
+    proposal_id: int
+    index: LogIndex
+    term: Term
+
+
+@dataclass(frozen=True, slots=True)
+class RejectProposalEffect:
+    """Notify runtime that a client proposal was rejected or lost leadership."""
+
+    proposal_id: int
+    reason: Literal["not_leader", "leadership_lost"]
+    leader_id: NodeId | None = None
+
+
 RaftEffect = (
     PersistEffect
     | SendRpcEffect
@@ -165,6 +185,8 @@ RaftEffect = (
     | ResetHeartbeatTimerEffect
     | CancelHeartbeatTimerEffect
     | ApplyEntriesEffect
+    | ProposalCommittedEffect
+    | RejectProposalEffect
 )
 
 
@@ -216,6 +238,7 @@ class RaftCore:
         self._match_index: dict[NodeId, LogIndex] = {}
         self._votes_granted: set[NodeId] = set()
         self._pre_votes_granted: set[NodeId] = set()
+        self._pending_proposals: dict[LogIndex, tuple[Term, int]] = {}
 
         self._election_timer_id: int = 0
         self._heartbeat_timer_id: int = 0
@@ -304,12 +327,14 @@ class RaftCore:
                         self._start_election(event.now_ms, effects)
             case HeartbeatTimeoutEvent():
                 if event.timer_id == self._heartbeat_timer_id and self._role is Role.LEADER:
-                    self._broadcast_heartbeats(effects)
+                    self._send_append_entries_to_all(effects)
                     self._arm_heartbeat_timer(effects)
             case RpcReceivedEvent():
                 self._handle_rpc(event.now_ms, event.sender, event.message, effects)
-            case ClientProposalEvent() | ReadBarrierEvent():
-                raise NotImplementedError("Client proposals and read barriers arrive in Slice 2+")
+            case ClientProposalEvent():
+                self._handle_client_proposal(event, effects)
+            case ReadBarrierEvent():
+                raise NotImplementedError("Read barriers arrive in Slice 3")
         return effects
 
     # --- Internal helpers ---
@@ -383,6 +408,16 @@ class RaftCore:
         if was_leader:
             self._heartbeat_timer_id += 1
             effects.append(CancelHeartbeatTimerEffect())
+            if self._pending_proposals:
+                for _, proposal_id in self._pending_proposals.values():
+                    effects.append(
+                        RejectProposalEffect(
+                            proposal_id=proposal_id,
+                            reason="leadership_lost",
+                            leader_id=leader_id,
+                        )
+                    )
+                self._pending_proposals.clear()
         return dirty
 
     def _start_pre_vote(self, effects: list[RaftEffect]) -> None:
@@ -413,12 +448,12 @@ class RaftCore:
         self._votes_granted = {self._node_id}
         self._pre_votes_granted.clear()
 
+        if len(self._votes_granted) >= self._quorum():
+            self._become_leader(now_ms, effects, hard_state_dirty=True)
+            return
+
         # Persist BEFORE sending any RequestVote RPC.
         effects.insert(0, PersistEffect(hard_state=self.hard_state))
-
-        if len(self._votes_granted) >= self._quorum():
-            self._become_leader(now_ms, effects)
-            return
 
         self._arm_election_timer(effects)
         req = RequestVoteRequest(
@@ -431,7 +466,13 @@ class RaftCore:
         for peer in self._peers:
             effects.append(SendRpcEffect(peer_id=peer, message=req))
 
-    def _become_leader(self, now_ms: int, effects: list[RaftEffect]) -> None:
+    def _become_leader(
+        self,
+        now_ms: int,
+        effects: list[RaftEffect],
+        *,
+        hard_state_dirty: bool = False,
+    ) -> None:
         self._role = Role.LEADER
         self._leader_id = self._node_id
         self._pre_voting = False
@@ -443,24 +484,123 @@ class RaftCore:
         self._next_index = dict.fromkeys(self._peers, next_idx)
         self._match_index = dict.fromkeys(self._peers, 0)
 
+        noop_entries: tuple[LogEntry, ...] = ()
+        if self._config.append_noop_on_election:
+            noop = LogEntry(
+                index=self._last_log_index() + 1,
+                term=self._current_term,
+                kind=EntryKind.NOOP,
+            )
+            self._log.append(noop)
+            noop_entries = (noop,)
+            # Send the new NOOP immediately to all peers.
+            self._next_index = dict.fromkeys(self._peers, noop.index)
+
+        if hard_state_dirty or noop_entries:
+            effects.insert(
+                0,
+                PersistEffect(
+                    hard_state=self.hard_state if hard_state_dirty else None,
+                    entries=noop_entries,
+                ),
+            )
+
+        if noop_entries:
+            self._maybe_advance_commit_index(effects)
+
         self._election_timer_id += 1
         effects.append(CancelElectionTimerEffect())
-        self._broadcast_heartbeats(effects)
+        self._send_append_entries_to_all(effects)
         self._arm_heartbeat_timer(effects)
 
-    def _broadcast_heartbeats(self, effects: list[RaftEffect]) -> None:
-        last_idx = self._last_log_index()
-        last_term = self._last_log_term()
+    def _send_append_entries(self, peer: NodeId, effects: list[RaftEffect]) -> None:
+        next_idx = self._next_index[peer]
+        prev_idx = next_idx - 1
+        prev_term = self._log[prev_idx].term
+        entries = tuple(self._log[next_idx:])
         req = AppendEntriesRequest(
             term=self._current_term,
             leader_id=self._node_id,
-            prev_log_index=last_idx,
-            prev_log_term=last_term,
-            entries=(),
+            prev_log_index=prev_idx,
+            prev_log_term=prev_term,
+            entries=entries,
             leader_commit=self._commit_index,
         )
+        effects.append(SendRpcEffect(peer_id=peer, message=req))
+
+    def _send_append_entries_to_all(self, effects: list[RaftEffect]) -> None:
         for peer in self._peers:
-            effects.append(SendRpcEffect(peer_id=peer, message=req))
+            self._send_append_entries(peer, effects)
+
+    def _maybe_advance_commit_index(self, effects: list[RaftEffect]) -> bool:
+        """Advance commit_index only for entries from current_term (Figure 8 rule)."""
+        quorum = self._quorum()
+        for n in range(self._last_log_index(), self._commit_index, -1):
+            if self._log[n].term != self._current_term:
+                continue
+            replicated = 1 + sum(1 for peer in self._peers if self._match_index[peer] >= n)
+            if replicated >= quorum:
+                self._commit_index = n
+                self._apply_committed(effects)
+                return True
+        return False
+
+    def _apply_committed(self, effects: list[RaftEffect]) -> None:
+        if self._commit_index <= self._last_applied:
+            return
+        to_apply = tuple(self._log[self._last_applied + 1 : self._commit_index + 1])
+        self._last_applied = self._commit_index
+        effects.append(ApplyEntriesEffect(entries=to_apply))
+        for entry in to_apply:
+            pending = self._pending_proposals.pop(entry.index, None)
+            if pending is not None:
+                expected_term, proposal_id = pending
+                if expected_term == entry.term:
+                    effects.append(
+                        ProposalCommittedEffect(
+                            proposal_id=proposal_id,
+                            index=entry.index,
+                            term=entry.term,
+                        )
+                    )
+                else:
+                    effects.append(
+                        RejectProposalEffect(
+                            proposal_id=proposal_id,
+                            reason="leadership_lost",
+                            leader_id=self._leader_id,
+                        )
+                    )
+
+    def _handle_client_proposal(
+        self,
+        event: ClientProposalEvent,
+        effects: list[RaftEffect],
+    ) -> None:
+        if self._role is not Role.LEADER:
+            effects.append(
+                RejectProposalEffect(
+                    proposal_id=event.proposal_id,
+                    reason="not_leader",
+                    leader_id=self._leader_id,
+                )
+            )
+            return
+
+        entry = LogEntry(
+            index=self._last_log_index() + 1,
+            term=self._current_term,
+            kind=EntryKind.COMMAND,
+            command=event.command,
+        )
+        self._log.append(entry)
+        self._pending_proposals[entry.index] = (entry.term, event.proposal_id)
+        effects.insert(0, PersistEffect(entries=(entry,)))
+
+        if self._quorum() == 1:
+            self._maybe_advance_commit_index(effects)
+            return
+        self._send_append_entries_to_all(effects)
 
     # --- RPC handlers ---
 
@@ -479,7 +619,7 @@ class RaftCore:
             case AppendEntriesRequest():
                 self._handle_append_entries(now_ms, sender, message, effects)
             case AppendEntriesResponse():
-                self._handle_append_entries_response(message, effects)
+                self._handle_append_entries_response(sender, message, effects)
 
     def _handle_request_vote(
         self,
@@ -598,27 +738,95 @@ class RaftCore:
             )
             return
 
-        dirty = self._become_follower(req.term, leader_id=req.leader_id, effects=effects)
+        hs_dirty = self._become_follower(req.term, leader_id=req.leader_id, effects=effects)
         self._last_leader_contact_ms = now_ms
         self._arm_election_timer(effects)
 
-        if dirty:
-            effects.insert(0, PersistEffect(hard_state=self.hard_state))
+        # Consistency check at prev_log_index with fast-backtrack conflict hints.
+        if req.prev_log_index >= len(self._log):
+            if hs_dirty:
+                effects.insert(0, PersistEffect(hard_state=self.hard_state))
+            effects.append(
+                SendRpcEffect(
+                    peer_id=sender,
+                    message=AppendEntriesResponse(
+                        term=self._current_term,
+                        success=False,
+                        conflict_term=None,
+                        conflict_index=len(self._log),
+                    ),
+                )
+            )
+            return
 
-        # Slice 1 handles leader heartbeats; Slice 2 adds log consistency & replication.
+        if self._log[req.prev_log_index].term != req.prev_log_term:
+            conflict_term = self._log[req.prev_log_index].term
+            first_idx = req.prev_log_index
+            while first_idx > 1 and self._log[first_idx - 1].term == conflict_term:
+                first_idx -= 1
+            if hs_dirty:
+                effects.insert(0, PersistEffect(hard_state=self.hard_state))
+            effects.append(
+                SendRpcEffect(
+                    peer_id=sender,
+                    message=AppendEntriesResponse(
+                        term=self._current_term,
+                        success=False,
+                        conflict_term=conflict_term,
+                        conflict_index=first_idx,
+                    ),
+                )
+            )
+            return
+
+        # Append only new/conflicting entries; preserve matching longer suffix on reordered RPCs.
+        truncate_from: LogIndex | None = None
+        entries_to_append: tuple[LogEntry, ...] = ()
+        for offset, entry in enumerate(req.entries):
+            idx = req.prev_log_index + 1 + offset
+            if idx < len(self._log):
+                if self._log[idx].term != entry.term:
+                    truncate_from = idx
+                    del self._log[idx:]
+                    entries_to_append = req.entries[offset:]
+                    self._log.extend(entries_to_append)
+                    break
+            else:
+                entries_to_append = req.entries[offset:]
+                self._log.extend(entries_to_append)
+                break
+
+        if hs_dirty or truncate_from is not None or entries_to_append:
+            effects.insert(
+                0,
+                PersistEffect(
+                    hard_state=self.hard_state if hs_dirty else None,
+                    truncate_from=truncate_from,
+                    entries=entries_to_append,
+                ),
+            )
+
+        last_new_index = req.prev_log_index + len(req.entries)
+        if req.leader_commit > self._commit_index:
+            target_commit = min(req.leader_commit, last_new_index)
+            if target_commit > self._commit_index:
+                self._commit_index = target_commit
+                self._apply_committed(effects)
+
         effects.append(
             SendRpcEffect(
                 peer_id=sender,
                 message=AppendEntriesResponse(
                     term=self._current_term,
                     success=True,
-                    match_index=self._last_log_index(),
+                    match_index=last_new_index,
                 ),
             )
         )
 
     def _handle_append_entries_response(
         self,
+        sender: NodeId,
         resp: AppendEntriesResponse,
         effects: list[RaftEffect],
     ) -> None:
@@ -627,3 +835,36 @@ class RaftCore:
             if dirty:
                 effects.insert(0, PersistEffect(hard_state=self.hard_state))
             self._arm_election_timer(effects)
+            return
+
+        if resp.term < self._current_term or self._role is not Role.LEADER:
+            return
+
+        if resp.success:
+            if resp.match_index > self._match_index[sender]:
+                self._match_index[sender] = min(resp.match_index, self._last_log_index())
+                self._next_index[sender] = max(
+                    self._next_index[sender],
+                    self._match_index[sender] + 1,
+                )
+                if self._maybe_advance_commit_index(effects):
+                    self._send_append_entries_to_all(effects)
+            return
+
+        # Rejection: 3-case fast backtracking (XLen / XTerm / XIndex / fallback).
+        if resp.conflict_term is not None and resp.conflict_index is not None:
+            last_with_term: LogIndex | None = None
+            for idx in range(self._last_log_index(), 0, -1):
+                if self._log[idx].term == resp.conflict_term:
+                    last_with_term = idx
+                    break
+            new_next = last_with_term + 1 if last_with_term is not None else resp.conflict_index
+        elif resp.conflict_index is not None:
+            new_next = resp.conflict_index
+        else:
+            new_next = self._next_index[sender] - 1
+
+        new_next = max(self._match_index[sender] + 1, min(new_next, self._last_log_index() + 1))
+        if new_next < self._next_index[sender]:
+            self._next_index[sender] = new_next
+            self._send_append_entries(sender, effects)

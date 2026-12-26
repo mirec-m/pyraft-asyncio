@@ -1,0 +1,660 @@
+"""Slice 2 tests: log replication, leader NOOP, Figure 7, fast backtracking, Figure 8."""
+
+from __future__ import annotations
+
+import random
+
+import pytest
+
+from raft.core import (
+    ClientProposalEvent,
+    ElectionTimeoutEvent,
+    PersistEffect,
+    RaftConfig,
+    RaftCore,
+    RejectProposalEffect,
+    RpcReceivedEvent,
+    SendRpcEffect,
+    StartEvent,
+)
+from raft.types import (
+    AppendEntriesRequest,
+    AppendEntriesResponse,
+    EntryKind,
+    HardState,
+    LogEntry,
+    PersistedState,
+    RequestVoteResponse,
+    Role,
+)
+from tests.harness.des import NetworkConfig, SimulatedCluster
+
+
+def _cmd(index: int, term: int, payload: bytes | None = None) -> LogEntry:
+    data = payload if payload is not None else f"t{term}-i{index}".encode()
+    return LogEntry(index=index, term=term, kind=EntryKind.COMMAND, command=data)
+
+
+def _entries_from_terms(terms: list[int]) -> tuple[LogEntry, ...]:
+    return tuple(_cmd(idx, term) for idx, term in enumerate(terms, start=1))
+
+
+def _make_leader_core(
+    node_id: str,
+    peers: list[str],
+    term: int,
+    entries: tuple[LogEntry, ...],
+    *,
+    append_noop_on_election: bool = False,
+) -> RaftCore:
+    """Elect node_id directly into LEADER state in `term` with given pre-existing entries."""
+    persisted = PersistedState(HardState(current_term=term - 1), entries)
+    core = RaftCore(
+        node_id,
+        peers,
+        config=RaftConfig(pre_vote=False, append_noop_on_election=append_noop_on_election),
+        persisted=persisted,
+        rng=random.Random(1),
+    )
+    core.step(StartEvent(now_ms=0))
+    core.step(ElectionTimeoutEvent(now_ms=200, timer_id=core._election_timer_id))
+    assert core.current_term == term
+    last_idx = core.log[-1].index
+    last_term = core.log[-1].term
+    for peer in peers:
+        if core.role is Role.LEADER:
+            break
+        core.step(
+            RpcReceivedEvent(
+                now_ms=205,
+                sender=peer,
+                message=RequestVoteResponse(term=term, vote_granted=True, pre_vote=False),
+            )
+        )
+    assert core.role is Role.LEADER
+    assert core.log[-1].index >= last_idx
+    assert core.log[-1].term >= last_term
+    return core
+
+
+# --- Basic Replication, Redirects, Leadership Lost & Leader NOOP (§8) ---
+
+
+@pytest.mark.parametrize("node_ids", [("n1",), ("n1", "n2", "n3"), ("n1", "n2", "n3", "n4", "n5")])
+def test_basic_replication_and_persistence(node_ids: tuple[str, ...]) -> None:
+    cluster = SimulatedCluster(node_ids, seed=42)
+    cluster.start_all()
+    assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=3_000)
+
+    commands = [f"cmd-{i}".encode() for i in range(5)]
+    proposal_ids = [cluster.submit_to_leader(cmd) for cmd in commands]
+
+    assert cluster.run_until(
+        lambda: all(pid in cluster.committed_proposals for pid in proposal_ids),
+        max_ms=3_000,
+    )
+    assert cluster.run_until(
+        lambda: all(cluster.applied_commands(nid) == commands for nid in node_ids),
+        max_ms=3_000,
+    )
+
+    leader = cluster.single_leader()
+    assert leader is not None
+    leader_log = cluster.node(leader).log
+    for nid in node_ids:
+        assert cluster.node(nid).log == leader_log
+        assert tuple(cluster.storage(nid).entries) == leader_log[1:]
+
+
+def test_follower_rejects_proposal_with_leader_hint() -> None:
+    cluster = SimulatedCluster(("n1", "n2", "n3"), seed=10)
+    cluster.start_all()
+    assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=3_000)
+
+    leader = cluster.single_leader()
+    assert leader is not None
+    assert cluster.run_until(
+        lambda: all(cluster.node(n).leader_id == leader for n in ("n1", "n2", "n3")),
+        max_ms=1_000,
+    )
+    follower = next(n for n in ("n1", "n2", "n3") if n != leader)
+
+    pid = cluster.submit(follower, b"nope")
+    assert cluster.run_until(lambda: pid in cluster.rejected_proposals, max_ms=1_000)
+    assert cluster.rejected_proposals[pid] == ("not_leader", leader)
+
+
+def test_pending_proposal_rejected_on_leadership_loss() -> None:
+    leader = _make_leader_core("n1", ["n2", "n3"], term=2, entries=())
+    eff1 = leader.step(ClientProposalEvent(now_ms=210, proposal_id=7, command=b"in-flight"))
+    assert isinstance(eff1[0], PersistEffect)
+
+    # Higher-term AppendEntries forces step-down -> pending proposal 7 rejected
+    eff2 = leader.step(
+        RpcReceivedEvent(
+            now_ms=220,
+            sender="n2",
+            message=AppendEntriesRequest(
+                term=5,
+                leader_id="n2",
+                prev_log_index=0,
+                prev_log_term=0,
+                entries=(),
+                leader_commit=0,
+            ),
+        )
+    )
+    assert leader.role is Role.FOLLOWER
+    assert RejectProposalEffect(proposal_id=7, reason="leadership_lost", leader_id="n2") in eff2
+
+
+def test_leader_noop_auto_flushes_prior_term_entry() -> None:
+    # Pre-seed all 3 nodes with an uncommitted term-1 entry at index 1.
+    prior = (_cmd(1, 1, b"legacy"),)
+    initial = {nid: PersistedState(HardState(current_term=1), prior) for nid in ("n1", "n2", "n3")}
+    cluster = SimulatedCluster(
+        ("n1", "n2", "n3"),
+        seed=17,
+        raft_config=RaftConfig(pre_vote=True, append_noop_on_election=True),
+        initial_storage=initial,
+    )
+    cluster.start_all()
+    assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=3_000)
+
+    # Without ANY new client proposal, the term-2 leader's NOOP commits and flushes index 1!
+    assert cluster.run_until(
+        lambda: all(cluster.applied_commands(nid) == [b"legacy"] for nid in ("n1", "n2", "n3")),
+        max_ms=3_000,
+    )
+    leader = cluster.single_leader()
+    assert leader is not None
+    assert cluster.node(leader).log[2].kind is EntryKind.NOOP
+    assert cluster.node(leader).log[2].term >= 2
+    assert cluster.node(leader).commit_index == 2
+
+
+# --- Figure 7 (a)-(f) Log Divergence Convergence ---
+
+
+@pytest.mark.parametrize(
+    ("label", "follower_terms"),
+    [
+        ("a", [1, 1, 1, 4, 4, 5, 5, 6, 6]),
+        ("b", [1, 1, 1, 4]),
+        ("c", [1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 6]),
+        ("d", [1, 1, 1, 4, 4, 5, 5, 6, 6, 6, 7, 7]),
+        ("e", [1, 1, 1, 4, 4, 4, 4]),
+        ("f", [1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3]),
+    ],
+)
+def test_figure_7_log_divergence_convergence(label: str, follower_terms: list[int]) -> None:
+    leader_terms = [1, 1, 1, 4, 4, 5, 5, 6, 6, 6]
+    leader_entries = _entries_from_terms(leader_terms)
+    follower_entries = _entries_from_terms(follower_terms)
+
+    initial = {
+        "n1": PersistedState(HardState(current_term=8, voted_for="n1"), leader_entries),
+        "n2": PersistedState(HardState(current_term=7), follower_entries),
+    }
+    cluster = SimulatedCluster(
+        ("n1", "n2"),
+        seed=1,
+        raft_config=RaftConfig(pre_vote=False, append_noop_on_election=False),
+        initial_storage=initial,
+    )
+    # Force n1 to win term 8 (n1 has higher term 8 and heartbeat immediately replicates)
+    # Use direct RPC exchange so n2 cannot interrupt n1.
+    leader = RaftCore(
+        "n1",
+        ["n2"],
+        config=RaftConfig(pre_vote=False, append_noop_on_election=False),
+        persisted=initial["n1"],
+        rng=random.Random(1),
+    )
+    leader._role = Role.LEADER
+    leader._leader_id = "n1"
+    leader._next_index = {"n2": len(leader_entries) + 1}
+    leader._match_index = {"n2": 0}
+
+    follower = RaftCore(
+        "n2",
+        ["n1"],
+        config=RaftConfig(pre_vote=False, append_noop_on_election=False),
+        persisted=initial["n2"],
+        rng=random.Random(2),
+    )
+    follower_storage = cluster.storage("n2")
+
+    # Pump AppendEntries round-trips until prefix 1..10 converges.
+    leader_effects = leader.step(
+        RpcReceivedEvent(
+            now_ms=10,
+            sender="n2",
+            message=AppendEntriesResponse(term=7, success=False),
+        )
+    )
+    leader.step(StartEvent(now_ms=0))
+    assert not leader_effects  # stale term response ignored
+    leader._become_leader(0, leader_effects := [])
+
+    def _pump(initial_effects: list[object]) -> None:
+        pending: list[tuple[str, str, AppendEntriesRequest | AppendEntriesResponse]] = [
+            ("n1", e.peer_id, e.message)
+            for e in initial_effects
+            if isinstance(e, SendRpcEffect)
+            and isinstance(e.message, (AppendEntriesRequest, AppendEntriesResponse))
+        ]
+        for _ in range(30):
+            if not pending:
+                break
+            src, dst, msg = pending.pop(0)
+            target = follower if dst == "n2" else leader
+            effects = target.step(RpcReceivedEvent(now_ms=20, sender=src, message=msg))
+            for eff in effects:
+                if isinstance(eff, PersistEffect) and dst == "n2":
+                    follower_storage.apply_persist(eff)
+                elif isinstance(eff, SendRpcEffect) and isinstance(
+                    eff.message, (AppendEntriesRequest, AppendEntriesResponse)
+                ):
+                    pending.append((dst, eff.peer_id, eff.message))
+
+    _pump(list(leader_effects))
+    assert follower.log[: len(leader_entries) + 1] == leader.log, f"Figure 7({label}) prefix"
+
+    # For cases (c) and (d), follower has extra uncommitted entries past index 10.
+    # Safe Raft preserves them on empty heartbeats; appending a new term-8 entry truncates them.
+    if len(follower.log) > len(leader.log):
+        prop_effects = leader.step(
+            ClientProposalEvent(now_ms=30, proposal_id=1, command=b"new-term8")
+        )
+        _pump(list(prop_effects))
+        expected_entries = (*leader_entries, _cmd(11, 8, b"new-term8"))
+    else:
+        expected_entries = leader_entries
+
+    assert follower.log == leader.log, f"Figure 7({label}) mismatch"
+    assert tuple(follower_storage.entries) == expected_entries
+
+
+# --- Fast Conflict Backtracking (XLen / XTerm / XIndex / fallback) ---
+
+
+def test_fast_backtrack_xlen() -> None:
+    leader_entries = _entries_from_terms([1] * 40)
+    follower_entries = _entries_from_terms([1, 1])
+
+    leader = _make_leader_core("n1", ["n2", "n3"], term=2, entries=leader_entries)
+    follower = RaftCore(
+        "n2",
+        ["n1", "n3"],
+        config=RaftConfig(pre_vote=False),
+        persisted=PersistedState(HardState(current_term=2), follower_entries),
+    )
+
+    # Leader tries prev_log_index=40 -> follower returns conflict_term=None, conflict_index=3
+    eff_f = follower.step(
+        RpcReceivedEvent(
+            now_ms=210,
+            sender="n1",
+            message=AppendEntriesRequest(
+                term=2,
+                leader_id="n1",
+                prev_log_index=40,
+                prev_log_term=1,
+                entries=(),
+                leader_commit=0,
+            ),
+        )
+    )
+    resp = next(e.message for e in eff_f if isinstance(e, SendRpcEffect))
+    assert resp == AppendEntriesResponse(
+        term=2, success=False, match_index=0, conflict_term=None, conflict_index=3
+    )
+
+    # Single rejected response jumps next_index straight from 41 -> 3!
+    leader.step(RpcReceivedEvent(now_ms=215, sender="n2", message=resp))
+    assert leader.next_index["n2"] == 3
+
+
+def test_fast_backtrack_xterm_absent_in_leader() -> None:
+    leader_entries = _entries_from_terms([1] + [3] * 10)
+    follower_entries = _entries_from_terms([1] + [2] * 25)
+
+    leader = _make_leader_core("n1", ["n2", "n3"], term=4, entries=leader_entries)
+    follower = RaftCore(
+        "n2",
+        ["n1", "n3"],
+        config=RaftConfig(pre_vote=False),
+        persisted=PersistedState(HardState(current_term=4), follower_entries),
+    )
+
+    eff_f = follower.step(
+        RpcReceivedEvent(
+            now_ms=210,
+            sender="n1",
+            message=AppendEntriesRequest(
+                term=4,
+                leader_id="n1",
+                prev_log_index=11,
+                prev_log_term=3,
+                entries=(),
+                leader_commit=0,
+            ),
+        )
+    )
+    resp = next(e.message for e in eff_f if isinstance(e, SendRpcEffect))
+    assert resp == AppendEntriesResponse(
+        term=4, success=False, match_index=0, conflict_term=2, conflict_index=2
+    )
+
+    leader.step(RpcReceivedEvent(now_ms=215, sender="n2", message=resp))
+    assert leader.next_index["n2"] == 2
+
+
+def test_fast_backtrack_xterm_present_in_leader() -> None:
+    # Leader: [t1, t2, t2, t4, t4] (last index of term 2 is 3 -> next_index should jump to 4)
+    leader_entries = _entries_from_terms([1, 2, 2, 4, 4])
+    follower_entries = _entries_from_terms([1, 2, 2, 2, 2, 2])
+
+    leader = _make_leader_core("n1", ["n2", "n3"], term=5, entries=leader_entries)
+    follower = RaftCore(
+        "n2",
+        ["n1", "n3"],
+        config=RaftConfig(pre_vote=False),
+        persisted=PersistedState(HardState(current_term=5), follower_entries),
+    )
+
+    eff_f = follower.step(
+        RpcReceivedEvent(
+            now_ms=210,
+            sender="n1",
+            message=AppendEntriesRequest(
+                term=5,
+                leader_id="n1",
+                prev_log_index=5,
+                prev_log_term=4,
+                entries=(),
+                leader_commit=0,
+            ),
+        )
+    )
+    resp = next(e.message for e in eff_f if isinstance(e, SendRpcEffect))
+    assert resp == AppendEntriesResponse(
+        term=5, success=False, match_index=0, conflict_term=2, conflict_index=2
+    )
+
+    leader.step(RpcReceivedEvent(now_ms=215, sender="n2", message=resp))
+    assert leader.next_index["n2"] == 4
+
+
+def test_fast_backtrack_fallback_decrement_when_no_hints() -> None:
+    leader_entries = _entries_from_terms([1, 1, 1, 1, 1])
+    leader = _make_leader_core("n1", ["n2", "n3"], term=2, entries=leader_entries)
+    assert leader.next_index["n2"] == 6
+
+    leader.step(
+        RpcReceivedEvent(
+            now_ms=215,
+            sender="n2",
+            message=AppendEntriesResponse(
+                term=2, success=False, match_index=0, conflict_term=None, conflict_index=None
+            ),
+        )
+    )
+    assert leader.next_index["n2"] == 5
+
+
+# --- Reordered Stale AppendEntries & Stale Reply Protection ---
+
+
+def test_reordered_stale_append_entries_preserves_suffix_and_commit() -> None:
+    e1, e2, e3 = _cmd(1, 1, b"a"), _cmd(2, 1, b"b"), _cmd(3, 1, b"c")
+    follower = RaftCore(
+        "n2",
+        ["n1", "n3"],
+        config=RaftConfig(pre_vote=False),
+        persisted=PersistedState(HardState(current_term=1), (e1, e2, e3)),
+    )
+    # Advance commit_index to 3
+    follower.step(
+        RpcReceivedEvent(
+            now_ms=10,
+            sender="n1",
+            message=AppendEntriesRequest(
+                term=1,
+                leader_id="n1",
+                prev_log_index=3,
+                prev_log_term=1,
+                entries=(),
+                leader_commit=3,
+            ),
+        )
+    )
+    assert follower.commit_index == 3
+
+    # Deliver stale shorter prefix carrying only e1 with leader_commit=1
+    effects = follower.step(
+        RpcReceivedEvent(
+            now_ms=20,
+            sender="n1",
+            message=AppendEntriesRequest(
+                term=1,
+                leader_id="n1",
+                prev_log_index=0,
+                prev_log_term=0,
+                entries=(e1,),
+                leader_commit=1,
+            ),
+        )
+    )
+    assert follower.log == (follower.log[0], e1, e2, e3)
+    assert follower.commit_index == 3
+    assert not any(isinstance(e, PersistEffect) for e in effects)
+    resp = next(e.message for e in effects if isinstance(e, SendRpcEffect))
+    assert resp == AppendEntriesResponse(term=1, success=True, match_index=1)
+
+
+def test_follower_commit_clamped_to_last_new_index() -> None:
+    e1, e2_old, e3_old = _cmd(1, 1), _cmd(2, 1), _cmd(3, 1)
+    follower = RaftCore(
+        "n2",
+        ["n1", "n3"],
+        config=RaftConfig(pre_vote=False),
+        persisted=PersistedState(HardState(current_term=2), (e1, e2_old, e3_old)),
+    )
+    # Heartbeat matches only through index 1 with leader_commit=3 -> must clamp commit_index to 1
+    follower.step(
+        RpcReceivedEvent(
+            now_ms=10,
+            sender="n1",
+            message=AppendEntriesRequest(
+                term=2,
+                leader_id="n1",
+                prev_log_index=1,
+                prev_log_term=1,
+                entries=(),
+                leader_commit=3,
+            ),
+        )
+    )
+    assert follower.commit_index == 1
+    assert follower.last_applied == 1
+
+
+def test_leader_ignores_stale_append_entries_responses() -> None:
+    entries = _entries_from_terms([1, 1, 1, 1, 1])
+    leader = _make_leader_core("n1", ["n2", "n3"], term=2, entries=entries)
+
+    # Confirm n2 matched all 5 entries
+    leader.step(
+        RpcReceivedEvent(
+            now_ms=210,
+            sender="n2",
+            message=AppendEntriesResponse(term=2, success=True, match_index=5),
+        )
+    )
+    assert leader.match_index["n2"] == 5
+    assert leader.next_index["n2"] == 6
+
+    # Stale success reply with lower match_index must NOT regress match_index/next_index
+    leader.step(
+        RpcReceivedEvent(
+            now_ms=211,
+            sender="n2",
+            message=AppendEntriesResponse(term=2, success=True, match_index=2),
+        )
+    )
+    assert leader.match_index["n2"] == 5
+    assert leader.next_index["n2"] == 6
+
+    # Stale failure reply must NOT regress next_index below match_index + 1
+    leader.step(
+        RpcReceivedEvent(
+            now_ms=212,
+            sender="n2",
+            message=AppendEntriesResponse(term=2, success=False, conflict_index=1),
+        )
+    )
+    assert leader.match_index["n2"] == 5
+    assert leader.next_index["n2"] == 6
+
+
+# --- Figure 8 Commit Rule (§5.4.2) ---
+
+
+def test_figure_8_does_not_commit_prior_term_entry_directly() -> None:
+    e1_t1 = _cmd(1, 1, b"e1")
+    e2_t2 = _cmd(2, 2, b"e2-term2")
+
+    leader = _make_leader_core("n1", ["n2", "n3", "n4", "n5"], term=4, entries=(e1_t1, e2_t2))
+    assert leader.commit_index == 0
+
+    # Replicate index 2 (term 2) to n2 and n3 -> now on MAJORITY (n1, n2, n3 = 3 of 5)!
+    leader.step(
+        RpcReceivedEvent(
+            now_ms=210,
+            sender="n2",
+            message=AppendEntriesResponse(term=4, success=True, match_index=2),
+        )
+    )
+    leader.step(
+        RpcReceivedEvent(
+            now_ms=211,
+            sender="n3",
+            message=AppendEntriesResponse(term=4, success=True, match_index=2),
+        )
+    )
+    # Figure 8 rule: leader in term 4 MUST NOT commit entry from term 2 directly!
+    assert leader.commit_index == 0
+    assert leader.last_applied == 0
+
+    # Now append a term-4 entry and replicate to majority -> commits indices 1, 2, AND 3 together!
+    leader.step(ClientProposalEvent(now_ms=220, proposal_id=1, command=b"e3-term4"))
+    leader.step(
+        RpcReceivedEvent(
+            now_ms=225,
+            sender="n2",
+            message=AppendEntriesResponse(term=4, success=True, match_index=3),
+        )
+    )
+    eff = leader.step(
+        RpcReceivedEvent(
+            now_ms=226,
+            sender="n3",
+            message=AppendEntriesResponse(term=4, success=True, match_index=3),
+        )
+    )
+    assert leader.commit_index == 3
+    assert leader.last_applied == 3
+    assert any(
+        isinstance(e, SendRpcEffect)
+        and isinstance(e.message, AppendEntriesRequest)
+        and e.message.leader_commit == 3
+        for e in eff
+    )
+
+
+def test_figure_8_overwrite_by_higher_last_term_leader() -> None:
+    e1_t1 = _cmd(1, 1, b"e1")
+    e2_t2 = _cmd(2, 2, b"e2-term2")
+    e2_t3 = _cmd(2, 3, b"e2-term3")
+
+    # Figure 8(c)-(d): n1, n2, n3 have (2, t2) replicated on a majority (UNCOMMITTED);
+    # n5 has (2, t3). n5 wins term 5 election and safely overwrites (2, t2) with (2, t3)!
+    initial = {
+        "n1": PersistedState(HardState(current_term=4), (e1_t1, e2_t2)),
+        "n2": PersistedState(HardState(current_term=4), (e1_t1, e2_t2)),
+        "n3": PersistedState(HardState(current_term=4), (e1_t1, e2_t2)),
+        "n4": PersistedState(HardState(current_term=4), (e1_t1,)),
+        "n5": PersistedState(HardState(current_term=4), (e1_t1, e2_t3)),
+    }
+    configs = {
+        nid: RaftConfig(
+            election_timeout_min_ms=150 if nid == "n5" else 400,
+            election_timeout_max_ms=150 if nid == "n5" else 500,
+            heartbeat_interval_ms=50,
+            pre_vote=True,
+            append_noop_on_election=True,
+        )
+        for nid in ("n1", "n2", "n3", "n4", "n5")
+    }
+    cluster = SimulatedCluster(
+        ("n1", "n2", "n3", "n4", "n5"),
+        seed=8,
+        raft_config=configs,
+        initial_storage=initial,
+    )
+    cluster.start_all()
+    assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=3_000)
+
+    leader = cluster.single_leader()
+    assert leader == "n5"
+    assert cluster.run_until(
+        lambda: all(
+            len(cluster.node(nid).log) >= 3 and cluster.node(nid).log[2] == e2_t3
+            for nid in ("n1", "n2", "n3", "n4", "n5")
+        ),
+        max_ms=3_000,
+    )
+    # All 5 nodes converge on e2_t3 and apply it cleanly with zero InvariantViolations
+    assert cluster.run_until(
+        lambda: all(
+            cluster.applied_commands(nid) == [b"e1", b"e2-term3"]
+            for nid in ("n1", "n2", "n3", "n4", "n5")
+        ),
+        max_ms=3_000,
+    )
+
+
+# --- Faulty-Network Replication Chaos ---
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
+def test_faulty_network_replication_chaos(seed: int) -> None:
+    nodes = ("n1", "n2", "n3", "n4", "n5")
+    cluster = SimulatedCluster(
+        nodes,
+        seed=seed,
+        raft_config=RaftConfig(pre_vote=True, append_noop_on_election=True),
+        network_config=NetworkConfig(
+            min_delay_ms=5, max_delay_ms=40, drop_rate=0.15, dup_rate=0.15
+        ),
+    )
+    cluster.start_all()
+    assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=10_000)
+
+    commands: list[bytes] = []
+    proposal_ids: list[int] = []
+    for i in range(15):
+        # Re-check leader in case of transient re-election under drops
+        assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=5_000)
+        cmd = f"chaos-{seed}-{i}".encode()
+        pid = cluster.submit_to_leader(cmd)
+        commands.append(cmd)
+        proposal_ids.append(pid)
+        cluster.run_for_ms(25)
+
+    assert cluster.run_until(
+        lambda: all(cluster.applied_commands(nid) == commands for nid in nodes),
+        max_ms=15_000,
+    )

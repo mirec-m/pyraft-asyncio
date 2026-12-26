@@ -288,14 +288,18 @@ def test_higher_term_step_down_on_all_rpc_types() -> None:
         assert core.current_term == 1
         return core
 
-    # 1. RequestVoteRequest with higher term
+    # 1. RequestVoteRequest with higher term and up-to-date log
     c1 = make_leader()
+    c1_status = c1.status()
     eff = c1.step(
         RpcReceivedEvent(
             now_ms=220,
             sender="n2",
             message=RequestVoteRequest(
-                term=5, candidate_id="n2", last_log_index=0, last_log_term=0
+                term=5,
+                candidate_id="n2",
+                last_log_index=c1_status.last_log_index,
+                last_log_term=c1_status.last_log_term,
             ),
         )
     )
