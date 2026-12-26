@@ -25,6 +25,8 @@ from raft.core import (
 )
 from raft.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
 from raft.node import RaftNode
+from raft.storage import FileWalStorage, InMemoryStorage, WalCorruptionError
+from raft.transport import AsyncioTcpTransport
 from raft.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
@@ -53,13 +55,16 @@ __all__ = [
     "AppendEntriesResponse",
     "ApplyEntriesEffect",
     "ApplyResult",
+    "AsyncioTcpTransport",
     "CancelElectionTimerEffect",
     "CancelHeartbeatTimerEffect",
     "ClientProposalEvent",
     "ElectionTimeoutEvent",
     "EntryKind",
+    "FileWalStorage",
     "HardState",
     "HeartbeatTimeoutEvent",
+    "InMemoryStorage",
     "LeadershipLostError",
     "LogEntry",
     "LogIndex",
@@ -95,4 +100,5 @@ __all__ = [
     "Storage",
     "Term",
     "Transport",
+    "WalCorruptionError",
 ]

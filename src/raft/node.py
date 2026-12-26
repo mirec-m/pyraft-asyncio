@@ -1,15 +1,60 @@
-"""Stub asyncio RaftNode runtime shell (to be implemented in Phase 3)."""
+"""Single-actor asyncio RaftNode runtime shell wrapping sans-I/O RaftCore."""
 
 from __future__ import annotations
 
+import asyncio
+import random
+import time
 from collections.abc import Sequence
 
+from raft.core import (
+    ApplyEntriesEffect,
+    CancelElectionTimerEffect,
+    CancelHeartbeatTimerEffect,
+    ClientProposalEvent,
+    ElectionTimeoutEvent,
+    HeartbeatTimeoutEvent,
+    PersistEffect,
+    ProposalCommittedEffect,
+    RaftConfig,
+    RaftCore,
+    RaftEvent,
+    ReadBarrierEvent,
+    ReadBarrierReadyEffect,
+    RejectProposalEffect,
+    RejectReadBarrierEffect,
+    ResetElectionTimerEffect,
+    ResetHeartbeatTimerEffect,
+    RpcReceivedEvent,
+    SendRpcEffect,
+    StartEvent,
+)
 from raft.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
-from raft.types import ApplyResult, LogIndex, NodeId, NodeStatus
+from raft.types import (
+    ApplyResult,
+    EntryKind,
+    LeadershipLostError,
+    LogIndex,
+    NodeId,
+    NodeStatus,
+    NodeStoppedError,
+    NotLeaderError,
+    ProposalTimeoutError,
+    Role,
+    RpcMessage,
+)
+
+
+def _now_ms() -> int:
+    return int(time.monotonic() * 1000)
 
 
 class RaftNode(RaftNodeProtocol):
-    """Single-actor asyncio Raft node implementation (Phase 3 stub)."""
+    """Strict single-actor asyncio runtime for sans-I/O RaftCore.
+
+    Every event is processed sequentially with PersistEffect awaited strictly
+    before any SendRpcEffect from that step is dispatched.
+    """
 
     def __init__(
         self,
@@ -18,24 +63,215 @@ class RaftNode(RaftNodeProtocol):
         state_machine: StateMachine,
         storage: Storage,
         transport: Transport,
+        config: RaftConfig | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         self.node_id = node_id
         self.peers = tuple(peers)
         self.state_machine = state_machine
         self.storage = storage
         self.transport = transport
+        self._config = config if config is not None else RaftConfig()
+        self._rng = rng
+
+        self._core: RaftCore | None = None
+        self._inbox: asyncio.Queue[RaftEvent | None] = asyncio.Queue()
+        self._actor_task: asyncio.Task[None] | None = None
+        self._running: bool = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+        self._election_timer: asyncio.TimerHandle | None = None
+        self._heartbeat_timer: asyncio.TimerHandle | None = None
+
+        self._next_proposal_id: int = 0
+        self._next_barrier_id: int = 0
+        self._proposal_waiters: dict[int, asyncio.Future[ApplyResult]] = {}
+        self._barrier_waiters: dict[int, asyncio.Future[LogIndex]] = {}
+        self._applied_results: dict[LogIndex, bytes] = {}
 
     async def start(self) -> None:
-        raise NotImplementedError("Implemented in Phase 3")
+        if self._running:
+            return
+        self._loop = asyncio.get_running_loop()
+        persisted = await self.storage.load()
+        self._core = RaftCore(
+            node_id=self.node_id,
+            peers=self.peers,
+            config=self._config,
+            persisted=persisted,
+            rng=self._rng,
+        )
+        self._inbox = asyncio.Queue()
+        self._running = True
+        self.transport.set_handler(self._on_rpc)
+        self._actor_task = asyncio.create_task(
+            self._actor_loop(),
+            name=f"raft-actor-{self.node_id}",
+        )
+        self._inbox.put_nowait(StartEvent(now_ms=_now_ms()))
 
     async def stop(self) -> None:
-        raise NotImplementedError("Implemented in Phase 3")
+        if not self._running:
+            return
+        self._running = False
+        self._cancel_election_timer()
+        self._cancel_heartbeat_timer()
+        self._inbox.put_nowait(None)
+        if self._actor_task is not None:
+            await self._actor_task
+            self._actor_task = None
+        self._fail_all_waiters(NodeStoppedError(f"Node {self.node_id!r} stopped"))
 
     async def submit(self, command: bytes, timeout: float | None = None) -> ApplyResult:
-        raise NotImplementedError("Implemented in Phase 3")
+        if not self._running or self._loop is None:
+            raise NodeStoppedError(f"Node {self.node_id!r} is stopped")
+        self._next_proposal_id += 1
+        proposal_id = self._next_proposal_id
+        fut: asyncio.Future[ApplyResult] = self._loop.create_future()
+        self._proposal_waiters[proposal_id] = fut
+        self._inbox.put_nowait(
+            ClientProposalEvent(now_ms=_now_ms(), proposal_id=proposal_id, command=command)
+        )
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except TimeoutError as exc:
+            self._proposal_waiters.pop(proposal_id, None)
+            raise ProposalTimeoutError(f"Proposal {proposal_id} timed out") from exc
 
     async def read_barrier(self, timeout: float | None = None) -> LogIndex:
-        raise NotImplementedError("Implemented in Phase 3")
+        if not self._running or self._loop is None:
+            raise NodeStoppedError(f"Node {self.node_id!r} is stopped")
+        self._next_barrier_id += 1
+        barrier_id = self._next_barrier_id
+        fut: asyncio.Future[LogIndex] = self._loop.create_future()
+        self._barrier_waiters[barrier_id] = fut
+        self._inbox.put_nowait(ReadBarrierEvent(now_ms=_now_ms(), barrier_id=barrier_id))
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except TimeoutError as exc:
+            self._barrier_waiters.pop(barrier_id, None)
+            raise ProposalTimeoutError(f"Read barrier {barrier_id} timed out") from exc
 
     def status(self) -> NodeStatus:
-        raise NotImplementedError("Implemented in Phase 3")
+        if self._core is None:
+            return NodeStatus(
+                node_id=self.node_id,
+                role=Role.FOLLOWER,
+                current_term=0,
+                leader_id=None,
+                commit_index=0,
+                last_applied=0,
+                last_log_index=0,
+                last_log_term=0,
+            )
+        return self._core.status()
+
+    async def _on_rpc(self, sender: NodeId, message: RpcMessage) -> None:
+        if self._running:
+            self._inbox.put_nowait(
+                RpcReceivedEvent(now_ms=_now_ms(), sender=sender, message=message)
+            )
+
+    def _cancel_election_timer(self) -> None:
+        if self._election_timer is not None:
+            self._election_timer.cancel()
+            self._election_timer = None
+
+    def _cancel_heartbeat_timer(self) -> None:
+        if self._heartbeat_timer is not None:
+            self._heartbeat_timer.cancel()
+            self._heartbeat_timer = None
+
+    def _fire_election_timeout(self, timer_id: int) -> None:
+        if self._running:
+            self._inbox.put_nowait(ElectionTimeoutEvent(now_ms=_now_ms(), timer_id=timer_id))
+
+    def _fire_heartbeat_timeout(self, timer_id: int) -> None:
+        if self._running:
+            self._inbox.put_nowait(HeartbeatTimeoutEvent(now_ms=_now_ms(), timer_id=timer_id))
+
+    def _fail_all_waiters(self, exc: Exception) -> None:
+        for fut in self._proposal_waiters.values():
+            if not fut.done():
+                fut.set_exception(exc)
+        self._proposal_waiters.clear()
+        for b_fut in self._barrier_waiters.values():
+            if not b_fut.done():
+                b_fut.set_exception(exc)
+        self._barrier_waiters.clear()
+        self._applied_results.clear()
+
+    async def _actor_loop(self) -> None:
+        assert self._core is not None
+        assert self._loop is not None
+        while True:
+            event = await self._inbox.get()
+            if event is None:
+                break
+            effects = self._core.step(event)
+            for effect in effects:
+                match effect:
+                    case PersistEffect():
+                        await self.storage.persist(
+                            hard_state=effect.hard_state,
+                            truncate_from=effect.truncate_from,
+                            entries=effect.entries,
+                        )
+                    case SendRpcEffect():
+                        self.transport.send(effect.peer_id, effect.message)
+                    case ResetElectionTimerEffect():
+                        self._cancel_election_timer()
+                        self._election_timer = self._loop.call_later(
+                            effect.delay_ms / 1000.0,
+                            self._fire_election_timeout,
+                            effect.timer_id,
+                        )
+                    case CancelElectionTimerEffect():
+                        self._cancel_election_timer()
+                    case ResetHeartbeatTimerEffect():
+                        self._cancel_heartbeat_timer()
+                        self._heartbeat_timer = self._loop.call_later(
+                            effect.delay_ms / 1000.0,
+                            self._fire_heartbeat_timeout,
+                            effect.timer_id,
+                        )
+                    case CancelHeartbeatTimerEffect():
+                        self._cancel_heartbeat_timer()
+                    case ApplyEntriesEffect():
+                        for entry in effect.entries:
+                            if entry.kind is EntryKind.COMMAND:
+                                res = self.state_machine.apply(entry.index, entry.command)
+                                self._applied_results[entry.index] = res
+                    case ProposalCommittedEffect():
+                        result_bytes = self._applied_results.pop(effect.index, b"")
+                        waiter = self._proposal_waiters.pop(effect.proposal_id, None)
+                        if waiter is not None and not waiter.done():
+                            waiter.set_result(
+                                ApplyResult(
+                                    index=effect.index,
+                                    term=effect.term,
+                                    result=result_bytes,
+                                )
+                            )
+                    case RejectProposalEffect():
+                        waiter = self._proposal_waiters.pop(effect.proposal_id, None)
+                        if waiter is not None and not waiter.done():
+                            err: Exception = (
+                                NotLeaderError(leader_id=effect.leader_id)
+                                if effect.reason == "not_leader"
+                                else LeadershipLostError(leader_id=effect.leader_id)
+                            )
+                            waiter.set_exception(err)
+                    case ReadBarrierReadyEffect():
+                        b_waiter = self._barrier_waiters.pop(effect.barrier_id, None)
+                        if b_waiter is not None and not b_waiter.done():
+                            b_waiter.set_result(effect.last_command_index)
+                    case RejectReadBarrierEffect():
+                        b_waiter = self._barrier_waiters.pop(effect.barrier_id, None)
+                        if b_waiter is not None and not b_waiter.done():
+                            b_err: Exception = (
+                                NotLeaderError(leader_id=effect.leader_id)
+                                if effect.reason == "not_leader"
+                                else LeadershipLostError(leader_id=effect.leader_id)
+                            )
+                            b_waiter.set_exception(b_err)

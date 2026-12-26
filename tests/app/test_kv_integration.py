@@ -24,10 +24,9 @@ from raft import (
     LeadershipLostError,
     NotLeaderError,
     ProposalTimeoutError,
-    RaftNode,
     Role,
 )
-from raft.types import HardState, LogIndex, NodeId, PersistedState, RpcMessage
+from raft.types import LogIndex
 from tests.app.conftest import KVClusterFixture
 
 
@@ -264,41 +263,3 @@ async def test_client_retries_with_positive_delay_and_non_leader_hint(
     kv_cluster.cluster.fail_next_submit(NotLeaderError(leader_id="n1"))
     res = await client.put("delayed", b"ok")
     assert res.version == 1
-
-
-async def test_raft_node_stub_raises_not_implemented() -> None:
-    class _NoopSM:
-        def apply(self, index: LogIndex, command: bytes) -> bytes:
-            del index, command
-            return b""
-
-    class _NoopStorage:
-        async def load(self) -> PersistedState:
-            return PersistedState(HardState(), ())
-
-        async def persist(
-            self,
-            hard_state: HardState | None = None,
-            truncate_from: LogIndex | None = None,
-            entries: Any = (),
-        ) -> None:
-            del hard_state, truncate_from, entries
-
-    class _NoopTransport:
-        def send(self, peer_id: NodeId, message: RpcMessage) -> None:
-            del peer_id, message
-
-        def set_handler(self, handler: Any) -> None:
-            del handler
-
-    node = RaftNode("n1", ["n2", "n3"], _NoopSM(), _NoopStorage(), _NoopTransport())
-    with pytest.raises(NotImplementedError):
-        await node.start()
-    with pytest.raises(NotImplementedError):
-        await node.stop()
-    with pytest.raises(NotImplementedError):
-        await node.submit(b"cmd")
-    with pytest.raises(NotImplementedError):
-        await node.read_barrier()
-    with pytest.raises(NotImplementedError):
-        node.status()
