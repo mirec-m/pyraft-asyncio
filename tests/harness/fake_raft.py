@@ -1,0 +1,207 @@
+"""In-memory contract fake implementing RaftNodeProtocol for Phase 1 app tests."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+
+from raft.interfaces import RaftNodeProtocol, StateMachine
+from raft.types import (
+    ApplyResult,
+    EntryKind,
+    LogEntry,
+    LogIndex,
+    NodeId,
+    NodeStatus,
+    NodeStoppedError,
+    NotLeaderError,
+    RaftError,
+    Role,
+    Term,
+)
+
+
+class FakeRaftNode(RaftNodeProtocol):
+    """Contract fake node delegating log replication to a FakeRaftCluster."""
+
+    def __init__(
+        self,
+        node_id: NodeId,
+        cluster: FakeRaftCluster,
+        state_machine: StateMachine,
+    ) -> None:
+        self.node_id = node_id
+        self._cluster = cluster
+        self._state_machine = state_machine
+        self.running: bool = False
+        self.last_applied: LogIndex = 0
+
+    async def start(self) -> None:
+        self.running = True
+        self._cluster.replay_to_node(self)
+
+    async def stop(self) -> None:
+        self.running = False
+
+    async def submit(self, command: bytes, timeout: float | None = None) -> ApplyResult:
+        del timeout
+        return self._cluster.submit_from(self, command)
+
+    async def read_barrier(self, timeout: float | None = None) -> LogIndex:
+        del timeout
+        return self._cluster.read_barrier_from(self)
+
+    def status(self) -> NodeStatus:
+        role = Role.LEADER if self._cluster.leader_id == self.node_id else Role.FOLLOWER
+        last_entry = self._cluster.log[-1]
+        return NodeStatus(
+            node_id=self.node_id,
+            role=role,
+            current_term=self._cluster.current_term,
+            leader_id=self._cluster.leader_id,
+            commit_index=self._cluster.commit_index,
+            last_applied=self.last_applied,
+            last_log_index=last_entry.index,
+            last_log_term=last_entry.term,
+        )
+
+    def apply_entry(self, entry: LogEntry) -> bytes:
+        assert entry.index == self.last_applied + 1
+        result = self._state_machine.apply(entry.index, entry.command)
+        self.last_applied = entry.index
+        return result
+
+
+class FakeRaftCluster:
+    """Single-leader in-memory Raft contract fake with fault injection."""
+
+    def __init__(self, state_machines: Mapping[NodeId, StateMachine]) -> None:
+        if not state_machines:
+            raise ValueError("state_machines must be non-empty")
+        self.log: list[LogEntry] = [LogEntry(index=0, term=0, kind=EntryKind.NOOP)]
+        self.current_term: Term = 0
+        self.leader_id: NodeId | None = None
+        self.commit_index: LogIndex = 0
+        self.nodes: dict[NodeId, FakeRaftNode] = {
+            node_id: FakeRaftNode(node_id=node_id, cluster=self, state_machine=sm)
+            for node_id, sm in state_machines.items()
+        }
+        self._fail_next_submit: RaftError | None = None
+        self._commit_then_fail_next_submit: RaftError | None = None
+        self._fail_next_read_barrier: RaftError | None = None
+        self._duplicate_next_delivery: bool = False
+        self._lag_next_read_barrier: bool = False
+
+    async def start_all(self) -> None:
+        for node in self.nodes.values():
+            await node.start()
+
+    async def stop_all(self) -> None:
+        for node in self.nodes.values():
+            await node.stop()
+        self.leader_id = None
+
+    def elect_leader(self, node_id: NodeId) -> None:
+        node = self.nodes[node_id]
+        if not node.running:
+            raise RuntimeError(f"Cannot elect stopped node {node_id!r}")
+        self.current_term += 1
+        self.leader_id = node_id
+
+    def step_down(self) -> None:
+        self.leader_id = None
+
+    async def stop_node(self, node_id: NodeId) -> None:
+        await self.nodes[node_id].stop()
+        if self.leader_id == node_id:
+            self.leader_id = None
+
+    async def restart_node(self, node_id: NodeId) -> None:
+        await self.nodes[node_id].start()
+
+    def fail_next_submit(self, error: RaftError) -> None:
+        """Fail the next submit call on the leader without committing."""
+        self._fail_next_submit = error
+
+    def commit_then_fail_next_submit(self, error: RaftError) -> None:
+        """Commit and apply the next command on all running nodes, then raise error."""
+        self._commit_then_fail_next_submit = error
+
+    def fail_next_read_barrier(self, error: RaftError) -> None:
+        """Fail the next read_barrier call on the leader."""
+        self._fail_next_read_barrier = error
+
+    def enable_duplicate_delivery_once(self) -> None:
+        """Deliver the next submitted command twice at consecutive log indices."""
+        self._duplicate_next_delivery = True
+
+    def inject_read_barrier_lag_once(self) -> None:
+        """Return barrier_index = last_applied + 1 without applying (tests KVNode guard)."""
+        self._lag_next_read_barrier = True
+
+    def replay_to_node(self, node: FakeRaftNode) -> None:
+        for entry in self.log[node.last_applied + 1 : self.commit_index + 1]:
+            if entry.kind is EntryKind.COMMAND:
+                node.apply_entry(entry)
+            else:
+                node.last_applied = entry.index
+
+    def submit_from(self, node: FakeRaftNode, command: bytes) -> ApplyResult:
+        if not node.running:
+            raise NodeStoppedError(f"Node {node.node_id!r} is stopped")
+        if self.leader_id != node.node_id:
+            raise NotLeaderError(leader_id=self.leader_id)
+
+        if self._fail_next_submit is not None:
+            err = self._fail_next_submit
+            self._fail_next_submit = None
+            raise err
+
+        deliveries = 2 if self._duplicate_next_delivery else 1
+        self._duplicate_next_delivery = False
+
+        last_entry: LogEntry | None = None
+        leader_result = b""
+        for _ in range(deliveries):
+            entry = LogEntry(
+                index=self.log[-1].index + 1,
+                term=self.current_term,
+                kind=EntryKind.COMMAND,
+                command=command,
+            )
+            self.log.append(entry)
+            self.commit_index = entry.index
+            last_entry = entry
+            for peer in self.nodes.values():
+                if peer.running:
+                    res = peer.apply_entry(entry)
+                    if peer.node_id == node.node_id:
+                        leader_result = res
+
+        if self._commit_then_fail_next_submit is not None:
+            err = self._commit_then_fail_next_submit
+            self._commit_then_fail_next_submit = None
+            raise err
+
+        assert last_entry is not None
+        return ApplyResult(index=last_entry.index, term=last_entry.term, result=leader_result)
+
+    def read_barrier_from(self, node: FakeRaftNode) -> LogIndex:
+        if not node.running:
+            raise NodeStoppedError(f"Node {node.node_id!r} is stopped")
+        if self.leader_id != node.node_id:
+            raise NotLeaderError(leader_id=self.leader_id)
+
+        if self._fail_next_read_barrier is not None:
+            err = self._fail_next_read_barrier
+            self._fail_next_read_barrier = None
+            raise err
+
+        if self._lag_next_read_barrier:
+            self._lag_next_read_barrier = False
+            return node.last_applied + 1
+
+        self.replay_to_node(node)
+        return self.commit_index
+
+    def running_nodes(self) -> Sequence[FakeRaftNode]:
+        return [n for n in self.nodes.values() if n.running]

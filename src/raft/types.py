@@ -1,0 +1,158 @@
+"""Core Raft protocol data types, RPC messages, and exceptions."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+
+NodeId = str
+Term = int
+LogIndex = int
+
+
+class Role(Enum):
+    """Raft server role per Ongaro & Ousterhout Figure 2."""
+
+    FOLLOWER = "follower"
+    CANDIDATE = "candidate"
+    LEADER = "leader"
+
+
+class EntryKind(Enum):
+    """Discriminator for Raft log entries."""
+
+    COMMAND = "command"
+    NOOP = "noop"
+
+
+@dataclass(frozen=True, slots=True)
+class LogEntry:
+    """Single 1-indexed Raft log entry (index=0, term=0 reserved for sentinel)."""
+
+    index: LogIndex
+    term: Term
+    kind: EntryKind
+    command: bytes = b""
+
+
+@dataclass(frozen=True, slots=True)
+class HardState:
+    """Durable consensus metadata persisted before responding to RPCs."""
+
+    current_term: Term = 0
+    voted_for: NodeId | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedState:
+    """Full durable state loaded on node startup/restart."""
+
+    hard_state: HardState
+    entries: tuple[LogEntry, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ApplyResult:
+    """Result returned once a submitted command is committed and applied."""
+
+    index: LogIndex
+    term: Term
+    result: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class NodeStatus:
+    """Read-only diagnostic snapshot of a Raft node's state."""
+
+    node_id: NodeId
+    role: Role
+    current_term: Term
+    leader_id: NodeId | None
+    commit_index: LogIndex
+    last_applied: LogIndex
+    last_log_index: LogIndex
+    last_log_term: Term
+
+
+@dataclass(frozen=True, slots=True)
+class RequestVoteRequest:
+    """RequestVote RPC arguments (Figure 2 + §9.6 Pre-Vote flag)."""
+
+    term: Term
+    candidate_id: NodeId
+    last_log_index: LogIndex
+    last_log_term: Term
+    pre_vote: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RequestVoteResponse:
+    """RequestVote RPC reply (Figure 2 + §9.6 Pre-Vote flag)."""
+
+    term: Term
+    vote_granted: bool
+    pre_vote: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AppendEntriesRequest:
+    """AppendEntries RPC arguments (Figure 2)."""
+
+    term: Term
+    leader_id: NodeId
+    prev_log_index: LogIndex
+    prev_log_term: Term
+    entries: tuple[LogEntry, ...]
+    leader_commit: LogIndex
+
+
+@dataclass(frozen=True, slots=True)
+class AppendEntriesResponse:
+    """AppendEntries RPC reply (Figure 2 + fast backtrack conflict hints)."""
+
+    term: Term
+    success: bool
+    match_index: LogIndex = 0
+    conflict_term: Term | None = None
+    conflict_index: LogIndex | None = None
+
+
+RpcMessage = RequestVoteRequest | RequestVoteResponse | AppendEntriesRequest | AppendEntriesResponse
+
+
+class RaftError(Exception):
+    """Base class for all Raft node errors."""
+
+
+class NotLeaderError(RaftError):
+    """Raised when a client contacts a non-leader node (entry was NOT appended)."""
+
+    def __init__(self, leader_id: NodeId | None = None, message: str | None = None) -> None:
+        self.leader_id = leader_id
+        detail = message or (
+            f"Node is not leader; known leader is {leader_id!r}"
+            if leader_id is not None
+            else "Node is not leader; leader unknown"
+        )
+        super().__init__(detail)
+
+
+class LeadershipLostError(RaftError):
+    """Raised when leadership is lost mid-proposal (outcome is AMBIGUOUS)."""
+
+    def __init__(self, leader_id: NodeId | None = None, message: str | None = None) -> None:
+        self.leader_id = leader_id
+        detail = message or (
+            f"Leadership lost during proposal; new leader hint is {leader_id!r}"
+            if leader_id is not None
+            else "Leadership lost during proposal; outcome ambiguous"
+        )
+        super().__init__(detail)
+
+
+class ProposalTimeoutError(RaftError):
+    """Raised when a proposal or read barrier times out (outcome is AMBIGUOUS)."""
+
+
+class NodeStoppedError(RaftError):
+    """Raised when an operation is attempted on or interrupted by a stopped node."""

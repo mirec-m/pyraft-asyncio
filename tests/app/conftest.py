@@ -1,0 +1,44 @@
+"""Shared fixtures for KV application tests (parameterized for future real Raft backend)."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+
+import pytest
+
+from kv_app import KVNode, KVStateMachine
+from raft.types import NodeId
+from tests.harness.fake_raft import FakeRaftCluster
+
+
+@dataclass
+class KVClusterFixture:
+    backend: str
+    cluster: FakeRaftCluster
+    kv_nodes: dict[NodeId, KVNode]
+    state_machines: dict[NodeId, KVStateMachine]
+
+
+@pytest.fixture(params=["fake"])
+async def kv_cluster(request: pytest.FixtureRequest) -> AsyncIterator[KVClusterFixture]:
+    backend: str = request.param
+    assert backend == "fake"
+    node_ids = ("n1", "n2", "n3")
+    state_machines = {node_id: KVStateMachine() for node_id in node_ids}
+    cluster = FakeRaftCluster(state_machines)
+    await cluster.start_all()
+    cluster.elect_leader("n1")
+    kv_nodes = {
+        node_id: KVNode(node_id=node_id, raft=cluster.nodes[node_id], state_machine=sm)
+        for node_id, sm in state_machines.items()
+    }
+    try:
+        yield KVClusterFixture(
+            backend=backend,
+            cluster=cluster,
+            kv_nodes=kv_nodes,
+            state_machines=state_machines,
+        )
+    finally:
+        await cluster.stop_all()
