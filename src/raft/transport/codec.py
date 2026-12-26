@@ -84,6 +84,7 @@ def encode_rpc(sender: NodeId, message: RpcMessage) -> bytes:
                     for e in message.entries
                 ],
                 "leader_commit": message.leader_commit,
+                "heartbeat_ctx": message.heartbeat_ctx,
             }
         case AppendEntriesResponse():
             body = {
@@ -93,6 +94,7 @@ def encode_rpc(sender: NodeId, message: RpcMessage) -> bytes:
                 "match_index": message.match_index,
                 "conflict_term": message.conflict_term,
                 "conflict_index": message.conflict_index,
+                "heartbeat_ctx": message.heartbeat_ctx,
             }
         case InstallSnapshotRequest():
             body = {
@@ -175,6 +177,7 @@ def decode_rpc(data: bytes) -> tuple[NodeId, RpcMessage]:
             prev_log_term=_require_int(body.get("prev_log_term"), "prev_log_term"),
             entries=tuple(entries),
             leader_commit=_require_int(body.get("leader_commit"), "leader_commit"),
+            heartbeat_ctx=_require_int(body.get("heartbeat_ctx", 0), "heartbeat_ctx"),
         )
     if msg_type == "ae_resp":
         return sender, AppendEntriesResponse(
@@ -183,6 +186,7 @@ def decode_rpc(data: bytes) -> tuple[NodeId, RpcMessage]:
             match_index=_require_int(body.get("match_index"), "match_index"),
             conflict_term=_require_opt_int(body.get("conflict_term"), "conflict_term"),
             conflict_index=_require_opt_int(body.get("conflict_index"), "conflict_index"),
+            heartbeat_ctx=_require_int(body.get("heartbeat_ctx", 0), "heartbeat_ctx"),
         )
     if msg_type == "is_req":
         raw_data = body.get("data")

@@ -640,8 +640,9 @@ async def test_e2e_kv_auto_compaction_and_install_snapshot_catch_up(tmp_path: Pa
         await transports[leader].stop()
         await storages[leader].close()
 
-        assert await client.get("k9") == VersionedValue(b"val-9", 10)
-        cas_res = await client.cas("k9", expected_version=10, new_value=b"val-9-updated")
+        client2 = KVClient(kv_nodes, client_id="snap-c2", max_retries=20, retry_delay=0.03)
+        assert await client2.get("k9") == VersionedValue(b"val-9", 10)
+        cas_res = await client2.cas("k9", expected_version=10, new_value=b"val-9-updated")
         assert cas_res == CasResult(swapped=True, current=VersionedValue(b"val-9-updated", 11))
     finally:
         for rn in typed_raft.values():

@@ -307,7 +307,7 @@ def test_read_barrier_tracks_last_command_index(node_ids: tuple[str, ...]) -> No
     b1 = cluster.read_barrier_on_leader()
     assert cluster.run_until(lambda: b1 in cluster.ready_read_barriers, max_ms=2_000)
     idx1, cmd_idx1 = cluster.ready_read_barriers[b1]
-    assert idx1 > last_cmd_idx
+    assert idx1 >= last_cmd_idx
     assert cmd_idx1 == last_cmd_idx
     assert cluster.applied_commands(leader) == [b"cmd-1", b"cmd-2"]
 
@@ -332,7 +332,11 @@ def test_follower_rejects_read_barrier_with_leader_hint() -> None:
 
 def test_partitioned_stale_leader_cannot_serve_read_barrier() -> None:
     nodes = ("n1", "n2", "n3", "n4", "n5")
-    cluster = SimulatedCluster(nodes, seed=303, raft_config=RaftConfig(pre_vote=True))
+    cluster = SimulatedCluster(
+        nodes,
+        seed=303,
+        raft_config=RaftConfig(pre_vote=True, check_quorum=False),
+    )
     cluster.start_all()
     assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=3_000)
 

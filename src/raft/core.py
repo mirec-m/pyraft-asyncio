@@ -39,6 +39,8 @@ class RaftConfig:
     pre_vote: bool = True
     append_noop_on_election: bool = True
     snapshot_threshold_entries: int | None = None
+    use_read_index: bool = True
+    check_quorum: bool = True
 
     def __post_init__(self) -> None:
         if self.heartbeat_interval_ms <= 0:
@@ -365,6 +367,13 @@ class RaftCore:
         self._pending_proposals: dict[LogIndex, tuple[Term, int]] = {}
         self._pending_read_barriers: dict[LogIndex, tuple[Term, int]] = {}
         self._pending_config_changes: dict[LogIndex, tuple[Term, int, tuple[NodeId, ...]]] = {}
+        # ReadIndex (§6.4) state: waiting for current-term commit vs awaiting heartbeat quorum.
+        self._read_index_waiting_commit: list[int] = []
+        self._read_index_pending: dict[int, tuple[LogIndex, int, set[NodeId]]] = {}
+        self._read_index_round_seq: int = 0
+        # Check-Quorum (§9.6) state on leader.
+        self._leader_elected_at_ms: int = 0
+        self._peer_last_ack_ms: dict[NodeId, int] = {}
         self._last_applied_command_index: LogIndex = snap_idx
         self._latest_config_index: LogIndex = 0
         self._committed_in_current_term: bool = False
@@ -482,8 +491,12 @@ class RaftCore:
                         self._start_election(event.now_ms, effects)
             case HeartbeatTimeoutEvent():
                 if event.timer_id == self._heartbeat_timer_id and self._role is Role.LEADER:
-                    self._send_append_entries_to_all(effects)
-                    self._arm_heartbeat_timer(effects)
+                    if self._check_quorum_lost(event.now_ms):
+                        self._become_follower(self._current_term, leader_id=None, effects=effects)
+                        self._arm_election_timer(effects)
+                    else:
+                        self._send_append_entries_to_all(effects)
+                        self._arm_heartbeat_timer(effects)
             case RpcReceivedEvent():
                 self._handle_rpc(event.now_ms, event.sender, event.message, effects)
             case ClientProposalEvent():
@@ -580,6 +593,20 @@ class RaftCore:
             return False
         return (now_ms - self._last_leader_contact_ms) < self._config.election_timeout_min_ms
 
+    def _check_quorum_lost(self, now_ms: int) -> bool:
+        """Check-Quorum (§9.6): True if leader has not heard from a majority within max timeout."""
+        if not self._config.check_quorum:
+            return False
+        window = self._config.election_timeout_max_ms
+        if (now_ms - self._leader_elected_at_ms) < window:
+            return False
+        active = 1 if self._node_id in self._voters else 0
+        for peer in self._peers:
+            last_ack = self._peer_last_ack_ms.get(peer)
+            if last_ack is not None and (now_ms - last_ack) < window:
+                active += 1
+        return active < self._quorum()
+
     def _next_election_timeout_ms(self) -> int:
         return self._rng.randint(
             self._config.election_timeout_min_ms,
@@ -646,6 +673,27 @@ class RaftCore:
                         )
                     )
                 self._pending_read_barriers.clear()
+            if self._read_index_waiting_commit:
+                for barrier_id in self._read_index_waiting_commit:
+                    effects.append(
+                        RejectReadBarrierEffect(
+                            barrier_id=barrier_id,
+                            reason="leadership_lost",
+                            leader_id=leader_id,
+                        )
+                    )
+                self._read_index_waiting_commit.clear()
+            if self._read_index_pending:
+                for barrier_id in self._read_index_pending:
+                    effects.append(
+                        RejectReadBarrierEffect(
+                            barrier_id=barrier_id,
+                            reason="leadership_lost",
+                            leader_id=leader_id,
+                        )
+                    )
+                self._read_index_pending.clear()
+            self._peer_last_ack_ms.clear()
             if self._pending_config_changes:
                 for _, change_id, _ in self._pending_config_changes.values():
                     effects.append(
@@ -718,6 +766,10 @@ class RaftCore:
         self._pre_votes_granted.clear()
         self._committed_in_current_term = False
         self._last_leader_contact_ms = now_ms
+        self._leader_elected_at_ms = now_ms
+        self._peer_last_ack_ms.clear()
+        self._read_index_waiting_commit.clear()
+        self._read_index_pending.clear()
 
         next_idx = self._last_log_index() + 1
         self._next_index = dict.fromkeys(self._peers, next_idx)
@@ -752,7 +804,13 @@ class RaftCore:
         self._send_append_entries_to_all(effects)
         self._arm_heartbeat_timer(effects)
 
-    def _send_append_entries(self, peer: NodeId, effects: list[RaftEffect]) -> None:
+    def _send_append_entries(
+        self,
+        peer: NodeId,
+        effects: list[RaftEffect],
+        *,
+        heartbeat_ctx: int | None = None,
+    ) -> None:
         next_idx = self._next_index[peer]
         if next_idx <= self._snapshot_index():
             assert self._snapshot is not None
@@ -769,6 +827,7 @@ class RaftCore:
             effects.append(SendRpcEffect(peer_id=peer, message=snap_req))
             return
 
+        ctx = heartbeat_ctx if heartbeat_ctx is not None else self._read_index_round_seq
         prev_idx = next_idx - 1
         prev_term = self._term_at(prev_idx)
         entries = self._entries_from(next_idx)
@@ -779,12 +838,18 @@ class RaftCore:
             prev_log_term=prev_term,
             entries=entries,
             leader_commit=self._commit_index,
+            heartbeat_ctx=ctx,
         )
         effects.append(SendRpcEffect(peer_id=peer, message=req))
 
-    def _send_append_entries_to_all(self, effects: list[RaftEffect]) -> None:
+    def _send_append_entries_to_all(
+        self,
+        effects: list[RaftEffect],
+        *,
+        heartbeat_ctx: int | None = None,
+    ) -> None:
         for peer in self._peers:
-            self._send_append_entries(peer, effects)
+            self._send_append_entries(peer, effects, heartbeat_ctx=heartbeat_ctx)
 
     def _maybe_advance_commit_index(self, effects: list[RaftEffect]) -> bool:
         """Advance commit_index only for entries from current_term (Figure 8 rule)."""
@@ -800,8 +865,62 @@ class RaftCore:
                 self._commit_index = n
                 self._committed_in_current_term = True
                 self._apply_committed(effects)
+                self._flush_waiting_read_index(effects)
                 return True
         return False
+
+    def _flush_waiting_read_index(self, effects: list[RaftEffect]) -> None:
+        """Start queued ReadIndex rounds once leader has committed in current_term."""
+        if not self._read_index_waiting_commit or not self._committed_in_current_term:
+            return
+        queued = list(self._read_index_waiting_commit)
+        self._read_index_waiting_commit.clear()
+        for barrier_id in queued:
+            self._start_read_index_round(barrier_id, effects)
+
+    def _start_read_index_round(self, barrier_id: int, effects: list[RaftEffect]) -> None:
+        """Start a zero-log-write ReadIndex quorum confirmation round (§6.4)."""
+        read_index = self._commit_index
+        acks: set[NodeId] = {self._node_id} if self._node_id in self._voters else set()
+        if len(acks) >= self._quorum():
+            effects.append(
+                ReadBarrierReadyEffect(
+                    barrier_id=barrier_id,
+                    index=read_index,
+                    last_command_index=self._last_applied_command_index,
+                )
+            )
+            return
+        self._read_index_round_seq += 1
+        round_id = self._read_index_round_seq
+        self._read_index_pending[barrier_id] = (read_index, round_id, acks)
+        self._send_append_entries_to_all(effects, heartbeat_ctx=round_id)
+
+    def _record_read_index_ack(
+        self,
+        sender: NodeId,
+        heartbeat_ctx: int,
+        effects: list[RaftEffect],
+    ) -> None:
+        """Advance pending ReadIndex rounds confirmed by sender with ctx >= round_id."""
+        if heartbeat_ctx <= 0 or not self._read_index_pending or sender not in self._voters:
+            return
+        quorum = self._quorum()
+        ready_ids: list[tuple[int, LogIndex]] = []
+        for barrier_id, (read_index, round_id, acks) in self._read_index_pending.items():
+            if heartbeat_ctx >= round_id:
+                acks.add(sender)
+                if len(acks) >= quorum and self._last_applied >= read_index:
+                    ready_ids.append((barrier_id, read_index))
+        for barrier_id, read_index in ready_ids:
+            self._read_index_pending.pop(barrier_id, None)
+            effects.append(
+                ReadBarrierReadyEffect(
+                    barrier_id=barrier_id,
+                    index=read_index,
+                    last_command_index=self._last_applied_command_index,
+                )
+            )
 
     def _apply_committed(self, effects: list[RaftEffect]) -> None:
         if self._commit_index <= self._last_applied:
@@ -886,6 +1005,13 @@ class RaftCore:
                     leader_id=self._leader_id,
                 )
             )
+            return
+
+        if self._config.use_read_index:
+            if not self._committed_in_current_term:
+                self._read_index_waiting_commit.append(event.barrier_id)
+                return
+            self._start_read_index_round(event.barrier_id, effects)
             return
 
         entry = LogEntry(
@@ -1057,11 +1183,11 @@ class RaftCore:
             case AppendEntriesRequest():
                 self._handle_append_entries(now_ms, sender, message, effects)
             case AppendEntriesResponse():
-                self._handle_append_entries_response(sender, message, effects)
+                self._handle_append_entries_response(now_ms, sender, message, effects)
             case InstallSnapshotRequest():
                 self._handle_install_snapshot(now_ms, sender, message, effects)
             case InstallSnapshotResponse():
-                self._handle_install_snapshot_response(sender, message, effects)
+                self._handle_install_snapshot_response(now_ms, sender, message, effects)
 
     def _handle_request_vote(
         self,
@@ -1203,6 +1329,7 @@ class RaftCore:
                             term=self._current_term,
                             success=True,
                             match_index=snap_idx,
+                            heartbeat_ctx=req.heartbeat_ctx,
                         ),
                     )
                 )
@@ -1224,6 +1351,7 @@ class RaftCore:
                         success=False,
                         conflict_term=None,
                         conflict_index=self._last_log_index() + 1,
+                        heartbeat_ctx=req.heartbeat_ctx,
                     ),
                 )
             )
@@ -1245,6 +1373,7 @@ class RaftCore:
                         success=False,
                         conflict_term=conflict_term,
                         conflict_index=first_idx,
+                        heartbeat_ctx=req.heartbeat_ctx,
                     ),
                 )
             )
@@ -1293,12 +1422,14 @@ class RaftCore:
                     term=self._current_term,
                     success=True,
                     match_index=last_new_index,
+                    heartbeat_ctx=req.heartbeat_ctx,
                 ),
             )
         )
 
     def _handle_append_entries_response(
         self,
+        now_ms: int,
         sender: NodeId,
         resp: AppendEntriesResponse,
         effects: list[RaftEffect],
@@ -1315,6 +1446,9 @@ class RaftCore:
         if sender not in self._next_index:
             return
 
+        # Any current-term reply from a voting peer counts for Check-Quorum & ReadIndex!
+        self._peer_last_ack_ms[sender] = now_ms
+
         if resp.success:
             if resp.match_index > self._match_index[sender]:
                 self._match_index[sender] = min(resp.match_index, self._last_log_index())
@@ -1327,7 +1461,12 @@ class RaftCore:
                     # Dissertation §4.2.2: leader steps down after committing its own removal.
                     if self._role is Role.LEADER and self._node_id not in self._voters:
                         self._become_follower(self._current_term, leader_id=None, effects=effects)
+                        return
+            self._record_read_index_ack(sender, resp.heartbeat_ctx, effects)
             return
+
+        # Even a log-mismatch rejection confirms current-term leadership for ReadIndex.
+        self._record_read_index_ack(sender, resp.heartbeat_ctx, effects)
 
         # Rejection: 3-case fast backtracking (XLen / XTerm / XIndex / fallback).
         if resp.conflict_term is not None and resp.conflict_index is not None:
@@ -1467,6 +1606,7 @@ class RaftCore:
 
     def _handle_install_snapshot_response(
         self,
+        now_ms: int,
         sender: NodeId,
         resp: InstallSnapshotResponse,
         effects: list[RaftEffect],
@@ -1482,6 +1622,8 @@ class RaftCore:
             return
         if sender not in self._next_index:
             return
+
+        self._peer_last_ack_ms[sender] = now_ms
 
         if resp.last_included_index > self._match_index[sender]:
             self._match_index[sender] = min(resp.last_included_index, self._last_log_index())

@@ -111,7 +111,7 @@ class RequestVoteResponse:
 
 @dataclass(frozen=True, slots=True)
 class AppendEntriesRequest:
-    """AppendEntries RPC arguments (Figure 2)."""
+    """AppendEntries RPC arguments (Figure 2 + ReadIndex heartbeat_ctx)."""
 
     term: Term
     leader_id: NodeId
@@ -119,17 +119,19 @@ class AppendEntriesRequest:
     prev_log_term: Term
     entries: tuple[LogEntry, ...]
     leader_commit: LogIndex
+    heartbeat_ctx: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class AppendEntriesResponse:
-    """AppendEntries RPC reply (Figure 2 + fast backtrack conflict hints)."""
+    """AppendEntries RPC reply (Figure 2 + fast backtrack hints + ReadIndex ctx)."""
 
     term: Term
     success: bool
     match_index: LogIndex = 0
     conflict_term: Term | None = None
     conflict_index: LogIndex | None = None
+    heartbeat_ctx: int = 0
 
 
 @dataclass(frozen=True, slots=True)
