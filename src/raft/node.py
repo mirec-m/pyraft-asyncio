@@ -14,6 +14,7 @@ from raft.core import (
     ClientProposalEvent,
     ElectionTimeoutEvent,
     HeartbeatTimeoutEvent,
+    InstallSnapshotEffect,
     PersistEffect,
     ProposalCommittedEffect,
     RaftConfig,
@@ -28,6 +29,7 @@ from raft.core import (
     RpcReceivedEvent,
     SendRpcEffect,
     StartEvent,
+    TakeSnapshotEvent,
 )
 from raft.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
 from raft.types import (
@@ -42,6 +44,7 @@ from raft.types import (
     ProposalTimeoutError,
     Role,
     RpcMessage,
+    Snapshot,
 )
 
 
@@ -75,7 +78,9 @@ class RaftNode(RaftNodeProtocol):
         self._rng = rng
 
         self._core: RaftCore | None = None
-        self._inbox: asyncio.Queue[RaftEvent | None] = asyncio.Queue()
+        self._inbox: asyncio.Queue[RaftEvent | asyncio.Future[Snapshot | None] | None] = (
+            asyncio.Queue()
+        )
         self._actor_task: asyncio.Task[None] | None = None
         self._running: bool = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -94,6 +99,11 @@ class RaftNode(RaftNodeProtocol):
             return
         self._loop = asyncio.get_running_loop()
         persisted = await self.storage.load()
+        if persisted.snapshot is not None:
+            self.state_machine.restore(
+                persisted.snapshot.last_included_index,
+                persisted.snapshot.data,
+            )
         self._core = RaftCore(
             node_id=self.node_id,
             peers=self.peers,
@@ -152,6 +162,14 @@ class RaftNode(RaftNodeProtocol):
             self._barrier_waiters.pop(barrier_id, None)
             raise ProposalTimeoutError(f"Read barrier {barrier_id} timed out") from exc
 
+    async def compact_log(self) -> Snapshot | None:
+        """Take an on-demand snapshot of all applied entries through the actor loop."""
+        if not self._running or self._loop is None:
+            raise NodeStoppedError(f"Node {self.node_id!r} is stopped")
+        fut: asyncio.Future[Snapshot | None] = self._loop.create_future()
+        self._inbox.put_nowait(fut)
+        return await fut
+
     def status(self) -> NodeStatus:
         if self._core is None:
             return NodeStatus(
@@ -201,14 +219,46 @@ class RaftNode(RaftNodeProtocol):
         self._barrier_waiters.clear()
         self._applied_results.clear()
 
+    async def _run_compaction(self) -> Snapshot | None:
+        assert self._core is not None
+        if self._core.last_applied <= self._core.snapshot_index:
+            return None
+        data = self.state_machine.snapshot()
+        snap_effects = self._core.step(
+            TakeSnapshotEvent(
+                now_ms=_now_ms(),
+                last_included_index=self._core.last_applied,
+                data=data,
+            )
+        )
+        for snap_eff in snap_effects:
+            if isinstance(snap_eff, PersistEffect):
+                await self.storage.persist(
+                    hard_state=snap_eff.hard_state,
+                    truncate_from=snap_eff.truncate_from,
+                    entries=snap_eff.entries,
+                    snapshot=snap_eff.snapshot,
+                )
+        return self._core.snapshot
+
     async def _actor_loop(self) -> None:
         assert self._core is not None
         assert self._loop is not None
         while True:
-            event = await self._inbox.get()
-            if event is None:
+            item = await self._inbox.get()
+            if item is None:
                 break
-            effects = self._core.step(event)
+            if isinstance(item, asyncio.Future):
+                try:
+                    snap = await self._run_compaction()
+                except Exception as exc:
+                    if not item.done():
+                        item.set_exception(exc)
+                else:
+                    if not item.done():
+                        item.set_result(snap)
+                continue
+            effects = self._core.step(item)
             for effect in effects:
                 match effect:
                     case PersistEffect():
@@ -216,6 +266,12 @@ class RaftNode(RaftNodeProtocol):
                             hard_state=effect.hard_state,
                             truncate_from=effect.truncate_from,
                             entries=effect.entries,
+                            snapshot=effect.snapshot,
+                        )
+                    case InstallSnapshotEffect():
+                        self.state_machine.restore(
+                            effect.snapshot.last_included_index,
+                            effect.snapshot.data,
                         )
                     case SendRpcEffect():
                         self.transport.send(effect.peer_id, effect.message)
@@ -275,3 +331,10 @@ class RaftNode(RaftNodeProtocol):
                                 else LeadershipLostError(leader_id=effect.leader_id)
                             )
                             b_waiter.set_exception(b_err)
+
+            threshold = self._config.snapshot_threshold_entries
+            if (
+                threshold is not None
+                and (self._core.last_applied - self._core.snapshot_index) >= threshold
+            ):
+                await self._run_compaction()

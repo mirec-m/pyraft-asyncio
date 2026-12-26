@@ -14,6 +14,7 @@ from raft.core import (
     ClientProposalEvent,
     ElectionTimeoutEvent,
     HeartbeatTimeoutEvent,
+    InstallSnapshotEffect,
     PersistEffect,
     ProposalCommittedEffect,
     RaftConfig,
@@ -28,6 +29,7 @@ from raft.core import (
     RpcReceivedEvent,
     SendRpcEffect,
     StartEvent,
+    TakeSnapshotEvent,
 )
 from raft.types import (
     EntryKind,
@@ -39,6 +41,7 @@ from raft.types import (
     RequestVoteResponse,
     Role,
     RpcMessage,
+    Snapshot,
     Term,
 )
 from tests.harness.invariants import NodeSnapshot, RaftInvariantMonitor
@@ -72,20 +75,31 @@ class SimStorage:
         if initial is not None:
             self.hard_state: HardState = initial.hard_state
             self.entries: list[LogEntry] = list(initial.entries)
+            self.snapshot: Snapshot | None = initial.snapshot
         else:
             self.hard_state = HardState()
             self.entries = []
+            self.snapshot = None
 
     def apply_persist(self, effect: PersistEffect) -> None:
         if effect.hard_state is not None:
             self.hard_state = effect.hard_state
+        if effect.snapshot is not None:
+            self.snapshot = effect.snapshot
+            self.entries = [
+                e for e in self.entries if e.index > effect.snapshot.last_included_index
+            ]
         if effect.truncate_from is not None:
             self.entries = [e for e in self.entries if e.index < effect.truncate_from]
         if effect.entries:
             self.entries.extend(effect.entries)
 
     def load(self) -> PersistedState:
-        return PersistedState(hard_state=self.hard_state, entries=tuple(self.entries))
+        return PersistedState(
+            hard_state=self.hard_state,
+            entries=tuple(self.entries),
+            snapshot=self.snapshot,
+        )
 
 
 @dataclass(frozen=True, order=True, slots=True)
@@ -146,6 +160,7 @@ class SimulatedCluster:
         self.rejected_proposals: dict[int, tuple[str, NodeId | None]] = {}
         self.ready_read_barriers: dict[int, tuple[LogIndex, LogIndex]] = {}
         self.rejected_read_barriers: dict[int, tuple[str, NodeId | None]] = {}
+        self.installed_snapshots: dict[NodeId, list[Snapshot]] = {nid: [] for nid in self.node_ids}
 
         for nid in self.node_ids:
             self._nodes[nid] = self._make_core(nid)
@@ -266,6 +281,20 @@ class SimulatedCluster:
         assert leader is not None, "Expected a single elected leader"
         return self.read_barrier(leader)
 
+    def take_snapshot(
+        self, node_id: NodeId, last_included_index: LogIndex, data: bytes = b"snap"
+    ) -> None:
+        """Schedule a TakeSnapshotEvent on node_id at the current logical time."""
+        self._schedule(
+            self.now_ms,
+            node_id,
+            TakeSnapshotEvent(
+                now_ms=self.now_ms,
+                last_included_index=last_included_index,
+                data=data,
+            ),
+        )
+
     def applied_log(self, node_id: NodeId) -> tuple[LogEntry, ...]:
         """Return all entries applied by node_id since its last start/restart."""
         return tuple(self.applied_logs[node_id])
@@ -322,6 +351,8 @@ class SimulatedCluster:
             match effect:
                 case PersistEffect():
                     self._storages[target].apply_persist(effect)
+                case InstallSnapshotEffect():
+                    self.installed_snapshots[target].append(effect.snapshot)
                 case ApplyEntriesEffect():
                     self.monitor.record_applied(target, effect.entries)
                     self.applied_logs[target].extend(effect.entries)

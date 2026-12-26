@@ -7,6 +7,7 @@ from raft.core import (
     ClientProposalEvent,
     ElectionTimeoutEvent,
     HeartbeatTimeoutEvent,
+    InstallSnapshotEffect,
     PersistEffect,
     ProposalCommittedEffect,
     RaftConfig,
@@ -22,6 +23,7 @@ from raft.core import (
     RpcReceivedEvent,
     SendRpcEffect,
     StartEvent,
+    TakeSnapshotEvent,
 )
 from raft.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
 from raft.node import RaftNode
@@ -33,6 +35,8 @@ from raft.types import (
     ApplyResult,
     EntryKind,
     HardState,
+    InstallSnapshotRequest,
+    InstallSnapshotResponse,
     LeadershipLostError,
     LogEntry,
     LogIndex,
@@ -47,6 +51,7 @@ from raft.types import (
     RequestVoteResponse,
     Role,
     RpcMessage,
+    Snapshot,
     Term,
 )
 
@@ -65,6 +70,9 @@ __all__ = [
     "HardState",
     "HeartbeatTimeoutEvent",
     "InMemoryStorage",
+    "InstallSnapshotEffect",
+    "InstallSnapshotRequest",
+    "InstallSnapshotResponse",
     "LeadershipLostError",
     "LogEntry",
     "LogIndex",
@@ -95,9 +103,11 @@ __all__ = [
     "RpcMessage",
     "RpcReceivedEvent",
     "SendRpcEffect",
+    "Snapshot",
     "StartEvent",
     "StateMachine",
     "Storage",
+    "TakeSnapshotEvent",
     "Term",
     "Transport",
     "WalCorruptionError",

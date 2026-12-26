@@ -1,9 +1,10 @@
-"""Atomic CRC32-framed append-only WAL storage and crash-safe in-memory storage."""
+"""Atomic CRC32-framed append-only WAL storage with snapshot compaction."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import json
 import os
 import struct
@@ -14,14 +15,22 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from raft.interfaces import Storage
-from raft.types import EntryKind, HardState, LogEntry, LogIndex, PersistedState, RaftError
+from raft.types import EntryKind, HardState, LogEntry, LogIndex, PersistedState, RaftError, Snapshot
 
 _HEADER_STRUCT = struct.Struct(">II")  # (payload_length, crc32)
 _WAL_FILENAME = "raft.wal"
+_WAL_TMP_FILENAME = "raft.wal.tmp"
+_SNAP_FILENAME = "snapshot.dat"
+_SNAP_TMP_FILENAME = "snapshot.tmp"
 
 
 class WalCorruptionError(RaftError):
-    """Raised when a complete WAL record fails CRC32 or structural validation."""
+    """Raised when a complete WAL or snapshot record fails CRC32 or structural validation."""
+
+
+def _frame(payload: bytes) -> bytes:
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    return _HEADER_STRUCT.pack(len(payload), crc) + payload
 
 
 def _encode_record(
@@ -47,8 +56,7 @@ def _encode_record(
         ],
     }
     payload = json.dumps(payload_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    crc = zlib.crc32(payload) & 0xFFFFFFFF
-    return _HEADER_STRUCT.pack(len(payload), crc) + payload
+    return _frame(payload)
 
 
 def _decode_record(payload: bytes) -> tuple[HardState | None, LogIndex | None, list[LogEntry]]:
@@ -86,13 +94,58 @@ def _decode_record(payload: bytes) -> tuple[HardState | None, LogIndex | None, l
             entry_term = raw_entry["term"]
             kind = EntryKind(raw_entry["kind"])
             cmd = base64.b64decode(raw_entry["command"].encode("ascii"), validate=True)
-        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+        except (KeyError, ValueError, TypeError, AttributeError, binascii.Error) as exc:
             raise WalCorruptionError("WAL entry is malformed") from exc
         if type(idx) is not int or type(entry_term) is not int:
             raise WalCorruptionError("WAL entry index/term must be ints")
         entries.append(LogEntry(index=idx, term=entry_term, kind=kind, command=cmd))
 
     return hs, truncate_from, entries
+
+
+def _encode_snapshot(snap: Snapshot) -> bytes:
+    payload = json.dumps(
+        {
+            "last_included_index": snap.last_included_index,
+            "last_included_term": snap.last_included_term,
+            "data": base64.b64encode(snap.data).decode("ascii"),
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return _frame(payload)
+
+
+def _decode_snapshot(raw: bytes) -> Snapshot:
+    if len(raw) < _HEADER_STRUCT.size:
+        raise WalCorruptionError("Snapshot file is truncated")
+    payload_len, expected_crc = _HEADER_STRUCT.unpack(raw[: _HEADER_STRUCT.size])
+    if len(raw) != _HEADER_STRUCT.size + payload_len:
+        raise WalCorruptionError("Snapshot file length mismatch")
+    payload = raw[_HEADER_STRUCT.size :]
+    actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
+    if actual_crc != expected_crc:
+        raise WalCorruptionError(
+            f"Snapshot CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+        )
+    try:
+        obj = json.loads(payload.decode("utf-8"))
+        idx = obj["last_included_index"]
+        term = obj["last_included_term"]
+        data = base64.b64decode(obj["data"].encode("ascii"), validate=True)
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        binascii.Error,
+        ValueError,
+    ) as exc:
+        raise WalCorruptionError("Snapshot payload is malformed") from exc
+    if type(idx) is not int or type(term) is not int:
+        raise WalCorruptionError("Snapshot index/term must be ints")
+    return Snapshot(last_included_index=idx, last_included_term=term, data=data)
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -104,27 +157,37 @@ def _fsync_dir(directory: Path) -> None:
 
 
 class InMemoryStorage(Storage):
-    """Atomic in-memory Storage implementation (useful for fast unit/runtime tests)."""
+    """Atomic in-memory Storage implementation with snapshot compaction."""
 
     def __init__(self, initial: PersistedState | None = None) -> None:
         if initial is not None:
             self._hard_state = initial.hard_state
             self._entries: list[LogEntry] = list(initial.entries)
+            self._snapshot: Snapshot | None = initial.snapshot
         else:
             self._hard_state = HardState()
             self._entries = []
+            self._snapshot = None
 
     async def load(self) -> PersistedState:
-        return PersistedState(hard_state=self._hard_state, entries=tuple(self._entries))
+        return PersistedState(
+            hard_state=self._hard_state,
+            entries=tuple(self._entries),
+            snapshot=self._snapshot,
+        )
 
     async def persist(
         self,
         hard_state: HardState | None = None,
         truncate_from: LogIndex | None = None,
         entries: Sequence[LogEntry] = (),
+        snapshot: Snapshot | None = None,
     ) -> None:
         if hard_state is not None:
             self._hard_state = hard_state
+        if snapshot is not None:
+            self._snapshot = snapshot
+            self._entries = [e for e in self._entries if e.index > snapshot.last_included_index]
         if truncate_from is not None:
             self._entries = [e for e in self._entries if e.index < truncate_from]
         if entries:
@@ -132,15 +195,22 @@ class InMemoryStorage(Storage):
 
 
 class FileWalStorage(Storage):
-    """Append-only CRC32-framed WAL executed on a dedicated single-worker thread."""
+    """Append-only CRC32-framed WAL + atomic snapshot compaction on a 1-worker thread."""
 
     def __init__(self, directory: Path | str, *, fsync: bool = True) -> None:
         self._dir = Path(directory)
         self._wal_path = self._dir / _WAL_FILENAME
+        self._wal_tmp_path = self._dir / _WAL_TMP_FILENAME
+        self._snap_path = self._dir / _SNAP_FILENAME
+        self._snap_tmp_path = self._dir / _SNAP_TMP_FILENAME
         self._fsync = fsync
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="raft-wal")
         self._file: BinaryIO | None = None
         self._closed = False
+        # Cached mirror of durable state on the single worker thread for fast WAL compaction.
+        self._cached_hard_state: HardState = HardState()
+        self._cached_entries: list[LogEntry] = []
+        self._cached_snapshot: Snapshot | None = None
 
     def _load_sync(self) -> PersistedState:
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -150,6 +220,10 @@ class FileWalStorage(Storage):
                 pass
             if self._fsync:
                 _fsync_dir(self._dir)
+
+        snapshot: Snapshot | None = None
+        if self._snap_path.exists():
+            snapshot = _decode_snapshot(self._snap_path.read_bytes())
 
         hard_state = HardState()
         entries: list[LogEntry] = []
@@ -190,18 +264,74 @@ class FileWalStorage(Storage):
                 if self._fsync:
                     os.fsync(f.fileno())
 
+        # Drop any WAL entries already covered by snapshot.dat (crash between snap & WAL rewrite).
+        if snapshot is not None:
+            entries = [e for e in entries if e.index > snapshot.last_included_index]
+
+        self._cached_hard_state = hard_state
+        self._cached_entries = list(entries)
+        self._cached_snapshot = snapshot
+
         if self._file is not None:
             self._file.close()
         self._file = self._wal_path.open("ab")
-        return PersistedState(hard_state=hard_state, entries=tuple(entries))
+        return PersistedState(
+            hard_state=hard_state,
+            entries=tuple(entries),
+            snapshot=snapshot,
+        )
 
-    def _persist_sync(self, frame: bytes) -> None:
+    def _atomic_write_file(self, tmp_path: Path, target_path: Path, data: bytes) -> None:
+        with tmp_path.open("wb") as f:
+            f.write(data)
+            f.flush()
+            if self._fsync:
+                os.fsync(f.fileno())
+        os.replace(tmp_path, target_path)
+        if self._fsync:
+            _fsync_dir(self._dir)
+
+    def _persist_sync(
+        self,
+        hard_state: HardState | None,
+        truncate_from: LogIndex | None,
+        entries: tuple[LogEntry, ...],
+        snapshot: Snapshot | None,
+    ) -> None:
+        self._dir.mkdir(parents=True, exist_ok=True)
+
+        if hard_state is not None:
+            self._cached_hard_state = hard_state
+        if snapshot is not None:
+            self._cached_snapshot = snapshot
+            self._cached_entries = [
+                e for e in self._cached_entries if e.index > snapshot.last_included_index
+            ]
+        if truncate_from is not None:
+            self._cached_entries = [e for e in self._cached_entries if e.index < truncate_from]
+        if entries:
+            self._cached_entries.extend(entries)
+
+        if snapshot is not None:
+            # 1. Atomically replace snapshot.dat first (crash-safe even if crash occurs before #2).
+            self._atomic_write_file(
+                self._snap_tmp_path, self._snap_path, _encode_snapshot(snapshot)
+            )
+            # 2. Atomically compact raft.wal to just current hard_state + uncompacted tail entries.
+            if self._file is not None:
+                self._file.close()
+                self._file = None
+            compacted_record = _encode_record(self._cached_hard_state, None, self._cached_entries)
+            self._atomic_write_file(self._wal_tmp_path, self._wal_path, compacted_record)
+            self._file = self._wal_path.open("ab")
+            return
+
         if self._file is None:
-            self._dir.mkdir(parents=True, exist_ok=True)
             created = not self._wal_path.exists()
             self._file = self._wal_path.open("ab")
             if created and self._fsync:
                 _fsync_dir(self._dir)
+        frame = _encode_record(hard_state, truncate_from, entries)
         self._file.write(frame)
         self._file.flush()
         if self._fsync:
@@ -223,14 +353,21 @@ class FileWalStorage(Storage):
         hard_state: HardState | None = None,
         truncate_from: LogIndex | None = None,
         entries: Sequence[LogEntry] = (),
+        snapshot: Snapshot | None = None,
     ) -> None:
         if self._closed:
             raise RuntimeError("FileWalStorage is closed")
-        if hard_state is None and truncate_from is None and not entries:
+        if hard_state is None and truncate_from is None and not entries and snapshot is None:
             return
-        frame = _encode_record(hard_state, truncate_from, entries)
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._executor, self._persist_sync, frame)
+        await loop.run_in_executor(
+            self._executor,
+            self._persist_sync,
+            hard_state,
+            truncate_from,
+            tuple(entries),
+            snapshot,
+        )
 
     async def close(self) -> None:
         if self._closed:

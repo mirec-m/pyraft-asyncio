@@ -14,6 +14,7 @@ from raft.types import (
     NodeStatus,
     PersistedState,
     RpcMessage,
+    Snapshot,
 )
 
 
@@ -26,9 +27,13 @@ class StateMachine(Protocol):
 
     def apply(self, index: LogIndex, command: bytes) -> bytes: ...
 
+    def snapshot(self) -> bytes: ...
+
+    def restore(self, last_included_index: LogIndex, data: bytes) -> None: ...
+
 
 class Storage(Protocol):
-    """Crash-safe durable storage for Raft hard state and log entries."""
+    """Crash-safe durable storage for Raft hard state, log entries, and snapshots."""
 
     async def load(self) -> PersistedState: ...
 
@@ -37,8 +42,9 @@ class Storage(Protocol):
         hard_state: HardState | None = None,
         truncate_from: LogIndex | None = None,
         entries: Sequence[LogEntry] = (),
+        snapshot: Snapshot | None = None,
     ) -> None:
-        """Atomically persist hard state updates, truncation, and appended entries."""
+        """Atomically persist hard state, truncation, appended entries, and/or snapshot."""
         ...
 
 

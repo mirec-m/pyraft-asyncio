@@ -11,6 +11,8 @@ from raft.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     EntryKind,
+    InstallSnapshotRequest,
+    InstallSnapshotResponse,
     LogEntry,
     NodeId,
     RequestVoteRequest,
@@ -92,6 +94,23 @@ def encode_rpc(sender: NodeId, message: RpcMessage) -> bytes:
                 "conflict_term": message.conflict_term,
                 "conflict_index": message.conflict_index,
             }
+        case InstallSnapshotRequest():
+            body = {
+                "type": "is_req",
+                "term": message.term,
+                "leader_id": message.leader_id,
+                "last_included_index": message.last_included_index,
+                "last_included_term": message.last_included_term,
+                "offset": message.offset,
+                "data": base64.b64encode(message.data).decode("ascii"),
+                "done": message.done,
+            }
+        case InstallSnapshotResponse():
+            body = {
+                "type": "is_resp",
+                "term": message.term,
+                "last_included_index": message.last_included_index,
+            }
     envelope = {"sender": sender, "msg": body}
     return json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
@@ -163,5 +182,31 @@ def decode_rpc(data: bytes) -> tuple[NodeId, RpcMessage]:
             match_index=_require_int(body.get("match_index"), "match_index"),
             conflict_term=_require_opt_int(body.get("conflict_term"), "conflict_term"),
             conflict_index=_require_opt_int(body.get("conflict_index"), "conflict_index"),
+        )
+    if msg_type == "is_req":
+        raw_data = body.get("data")
+        if not isinstance(raw_data, str):
+            raise ValueError("Field 'data' must be base64 str")
+        try:
+            snap_bytes = base64.b64decode(raw_data.encode("ascii"), validate=True)
+        except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+            raise ValueError("Field 'data' is not valid base64") from exc
+        return sender, InstallSnapshotRequest(
+            term=_require_int(body.get("term"), "term"),
+            leader_id=_require_str(body.get("leader_id"), "leader_id"),
+            last_included_index=_require_int(
+                body.get("last_included_index"), "last_included_index"
+            ),
+            last_included_term=_require_int(body.get("last_included_term"), "last_included_term"),
+            offset=_require_int(body.get("offset"), "offset"),
+            data=snap_bytes,
+            done=_require_bool(body.get("done"), "done"),
+        )
+    if msg_type == "is_resp":
+        return sender, InstallSnapshotResponse(
+            term=_require_int(body.get("term"), "term"),
+            last_included_index=_require_int(
+                body.get("last_included_index"), "last_included_index"
+            ),
         )
     raise ValueError(f"Unknown RPC message type: {msg_type!r}")

@@ -44,11 +44,21 @@ class HardState:
 
 
 @dataclass(frozen=True, slots=True)
+class Snapshot:
+    """Compacted state machine snapshot at (last_included_index, last_included_term)."""
+
+    last_included_index: LogIndex
+    last_included_term: Term
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class PersistedState:
     """Full durable state loaded on node startup/restart."""
 
     hard_state: HardState
     entries: tuple[LogEntry, ...]
+    snapshot: Snapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +82,8 @@ class NodeStatus:
     last_applied: LogIndex
     last_log_index: LogIndex
     last_log_term: Term
+    snapshot_index: LogIndex = 0
+    snapshot_term: Term = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +129,35 @@ class AppendEntriesResponse:
     conflict_index: LogIndex | None = None
 
 
-RpcMessage = RequestVoteRequest | RequestVoteResponse | AppendEntriesRequest | AppendEntriesResponse
+@dataclass(frozen=True, slots=True)
+class InstallSnapshotRequest:
+    """InstallSnapshot RPC arguments (Raft Paper Figure 13)."""
+
+    term: Term
+    leader_id: NodeId
+    last_included_index: LogIndex
+    last_included_term: Term
+    offset: int
+    data: bytes
+    done: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class InstallSnapshotResponse:
+    """InstallSnapshot RPC reply (Figure 13 + installed index hint)."""
+
+    term: Term
+    last_included_index: LogIndex = 0
+
+
+RpcMessage = (
+    RequestVoteRequest
+    | RequestVoteResponse
+    | AppendEntriesRequest
+    | AppendEntriesResponse
+    | InstallSnapshotRequest
+    | InstallSnapshotResponse
+)
 
 
 class RaftError(Exception):

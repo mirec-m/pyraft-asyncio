@@ -33,6 +33,13 @@ class _RecordingSM:
         self.commands.append(command)
         return f"ok:{command.decode()}".encode()
 
+    def snapshot(self) -> bytes:
+        return b"\n".join(self.commands)
+
+    def restore(self, last_included_index: LogIndex, data: bytes) -> None:
+        self.last_applied = last_included_index
+        self.commands = data.split(b"\n") if data else []
+
 
 async def _wait_for_leader(nodes: dict[NodeId, RaftNode], timeout: float = 3.0) -> NodeId:
     deadline = asyncio.get_running_loop().time() + timeout

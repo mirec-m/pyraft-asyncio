@@ -92,22 +92,37 @@ class RaftInvariantMonitor:
                 key = (snap.current_term, snap.node_id)
                 prev_log = self.leader_logs.get(key)
                 if prev_log is not None:
-                    if len(snap.log) < len(prev_log):
+                    if snap.log[-1].index < prev_log[-1].index:
                         raise InvariantViolation(
                             f"Leader Append-Only violated by {snap.node_id!r} "
-                            f"in term {snap.current_term}: log shrank from "
-                            f"{len(prev_log)} to {len(snap.log)}"
+                            f"in term {snap.current_term}: last log index shrank from "
+                            f"{prev_log[-1].index} to {snap.log[-1].index}"
                         )
-                    if snap.log[: len(prev_log)] != prev_log:
-                        raise InvariantViolation(
-                            f"Leader Append-Only violated by {snap.node_id!r} "
-                            f"in term {snap.current_term}: previously appended entries modified"
-                        )
+                    prev_base = prev_log[0].index
+                    cur_base = snap.log[0].index
+                    overlap_start = max(prev_base, cur_base)
+                    # Compare all overlapping indices still present (accounting for compaction).
+                    for idx in range(overlap_start, prev_log[-1].index + 1):
+                        prev_entry = prev_log[idx - prev_base]
+                        cur_entry = snap.log[idx - cur_base]
+                        if idx == cur_base and prev_entry.index == cur_entry.index:
+                            # Sentinel at snapshot boundary only preserves (index, term).
+                            if prev_entry.term != cur_entry.term:
+                                raise InvariantViolation(
+                                    f"Leader Append-Only violated by {snap.node_id!r} "
+                                    f"in term {snap.current_term}: snapshot boundary term changed"
+                                )
+                        elif cur_entry != prev_entry:
+                            raise InvariantViolation(
+                                f"Leader Append-Only violated by {snap.node_id!r} "
+                                f"in term {snap.current_term}: entry at index {idx} modified"
+                            )
                 self.leader_logs[key] = snap.log
 
-            # Record committed entries and check consistency.
-            for idx in range(1, snap.commit_index + 1):
-                entry = snap.log[idx]
+            # Record committed entries present past the snapshot sentinel.
+            base = snap.log[0].index
+            for idx in range(max(1, base + 1), snap.commit_index + 1):
+                entry = snap.log[idx - base]
                 prev_committed = self.committed_entries.get(idx)
                 if prev_committed is not None and prev_committed != entry:
                     raise InvariantViolation(
@@ -116,27 +131,39 @@ class RaftInvariantMonitor:
                     )
                 self.committed_entries[idx] = entry
 
-        # Log Matching: if two logs share (index, term), prefixes through index must match.
+        # Log Matching: if two logs share (index, term), overlapping prefixes through index match.
         for i, left in enumerate(snapshots):
+            left_base = left.log[0].index
+            left_last = left.log[-1].index
             for right in snapshots[i + 1 :]:
-                common = min(len(left.log), len(right.log))
-                for idx in range(common - 1, -1, -1):
-                    if left.log[idx].term == right.log[idx].term:
-                        if left.log[: idx + 1] != right.log[: idx + 1]:
-                            raise InvariantViolation(
-                                f"Log Matching violated between {left.node_id!r} and "
-                                f"{right.node_id!r} at index {idx} (term {left.log[idx].term})"
-                            )
+                right_base = right.log[0].index
+                right_last = right.log[-1].index
+                lo = max(left_base, right_base) + 1
+                hi = min(left_last, right_last)
+                for idx in range(hi, lo - 1, -1):
+                    if left.log[idx - left_base].term == right.log[idx - right_base].term:
+                        for check_idx in range(lo, idx + 1):
+                            if left.log[check_idx - left_base] != right.log[check_idx - right_base]:
+                                raise InvariantViolation(
+                                    f"Log Matching violated between {left.node_id!r} and "
+                                    f"{right.node_id!r} at index {idx} "
+                                    f"(term {left.log[idx - left_base].term})"
+                                )
                         break
 
         # Leader Completeness: every leader in term T must contain all entries committed in < T.
         for snap in snapshots:
             if snap.role is not Role.LEADER:
                 continue
+            base = snap.log[0].index
+            last = snap.log[-1].index
             for idx, entry in self.committed_entries.items():
-                if entry.term < snap.current_term and (
-                    idx >= len(snap.log) or snap.log[idx] != entry
-                ):
+                if entry.term >= snap.current_term:
+                    continue
+                if idx <= base:
+                    # Already compacted into this leader's snapshot.
+                    continue
+                if idx > last or snap.log[idx - base] != entry:
                     raise InvariantViolation(
                         f"Leader Completeness violated by {snap.node_id!r} in term "
                         f"{snap.current_term}: missing committed entry {entry!r} at index {idx}"

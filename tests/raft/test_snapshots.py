@@ -1,0 +1,652 @@
+"""Phase 4A tests: Log Compaction & Snapshotting (Raft §7 / Figure 13)."""
+
+from __future__ import annotations
+
+import asyncio
+import random
+from pathlib import Path
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from kv_app import (
+    CasCommand,
+    CasResult,
+    CodecError,
+    KVClient,
+    KVNode,
+    KVStateMachine,
+    PutCommand,
+    VersionedValue,
+    decode_result,
+    encode_command,
+)
+from raft import (
+    AsyncioTcpTransport,
+    FileWalStorage,
+    HardState,
+    InstallSnapshotEffect,
+    InstallSnapshotRequest,
+    InstallSnapshotResponse,
+    LogEntry,
+    NodeId,
+    PersistedState,
+    PersistEffect,
+    RaftConfig,
+    RaftCore,
+    Role,
+    RpcReceivedEvent,
+    SendRpcEffect,
+    Snapshot,
+    TakeSnapshotEvent,
+    WalCorruptionError,
+)
+from raft.transport import decode_rpc, encode_rpc
+from raft.types import AppendEntriesRequest, AppendEntriesResponse, EntryKind
+from tests.harness.des import SimulatedCluster
+
+
+def _cmd(index: int, term: int, payload: bytes) -> LogEntry:
+    return LogEntry(index=index, term=term, kind=EntryKind.COMMAND, command=payload)
+
+
+# --- 1. KVStateMachine Snapshot & Restore ---
+
+
+def test_kv_state_machine_snapshot_preserves_store_versions_and_sessions() -> None:
+    sm1 = KVStateMachine()
+    sm1.apply(1, encode_command(PutCommand("a", b"v1", "c1", 1)))
+    cas_cmd = encode_command(CasCommand("a", 1, b"v2", "c2", 1))
+    r_cas = decode_result(sm1.apply(2, cas_cmd))
+    assert r_cas == CasResult(swapped=True, current=VersionedValue(b"v2", 2))
+    sm1.apply(3, encode_command(PutCommand("a", b"v3", "c1", 2)))
+
+    snap_bytes = sm1.snapshot()
+
+    sm2 = KVStateMachine()
+    sm2.restore(3, snap_bytes)
+    assert sm2.last_applied == 3
+    assert sm2.get_local("a") == VersionedValue(b"v3", 3)
+
+    # Retried CAS from c2 MUST return cached swapped=True (version=2) without overwriting v3!
+    r_cas_dup = decode_result(sm2.apply(4, cas_cmd))
+    assert r_cas_dup == CasResult(swapped=True, current=VersionedValue(b"v2", 2))
+    assert sm2.get_local("a") == VersionedValue(b"v3", 3)
+
+    # Next version continues monotonically from 4 (never resets to 1!)
+    r_next = decode_result(sm2.apply(5, encode_command(PutCommand("b", b"x", "c1", 3))))
+    assert r_next.version == 4  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    "bad_snap",
+    [
+        b"\xff\xfe",
+        b"[]",
+        b'{"next_version": 0, "store": {}, "sessions": {}}',
+        b'{"next_version": 1, "store": [], "sessions": {}}',
+        b'{"next_version": 1, "store": {"k": "bad"}, "sessions": {}}',
+        b'{"next_version": 1, "store": {"k": {"value": "!!!", "version": 1}}, "sessions": {}}',
+        b'{"next_version": 1, "store": {}, "sessions": {"c1": "bad"}}',
+        b'{"next_version": 1, "store": {}, "sessions": {"c1": [1, "!!!"]}}',
+    ],
+)
+def test_kv_state_machine_restore_rejects_corrupt(bad_snap: bytes) -> None:
+    sm = KVStateMachine()
+    with pytest.raises(CodecError):
+        sm.restore(1, bad_snap)
+
+
+@given(
+    pairs=st.lists(
+        st.tuples(
+            st.text(alphabet="abcde", min_size=1, max_size=4),
+            st.binary(max_size=16),
+        ),
+        min_size=1,
+        max_size=15,
+    )
+)
+def test_hypothesis_kv_snapshot_round_trip(pairs: list[tuple[str, bytes]]) -> None:
+    sm1 = KVStateMachine()
+    for i, (k, v) in enumerate(pairs, start=1):
+        sm1.apply(i, encode_command(PutCommand(k, v, "c1", i)))
+
+    sm2 = KVStateMachine()
+    sm2.restore(len(pairs), sm1.snapshot())
+    assert sm2.last_applied == sm1.last_applied
+    for k, _ in pairs:
+        assert sm2.get_local(k) == sm1.get_local(k)
+    assert sm2.snapshot() == sm1.snapshot()
+
+
+# --- 2. FileWalStorage Atomic Compaction & Crash Recovery ---
+
+
+async def test_wal_snapshot_compacts_disk_and_survives_reopen(tmp_path: Path) -> None:
+    wal = FileWalStorage(tmp_path, fsync=True)
+    await wal.load()
+    for i in range(1, 21):
+        await wal.persist(
+            hard_state=HardState(current_term=2, voted_for="n1"),
+            entries=(_cmd(i, 2, b"payload-" + bytes([i]) * 64),),
+        )
+    wal_size_before = (tmp_path / "raft.wal").stat().st_size
+
+    snap = Snapshot(last_included_index=15, last_included_term=2, data=b"snap-at-15")
+    await wal.persist(snapshot=snap)
+    wal_size_after = (tmp_path / "raft.wal").stat().st_size
+    await wal.close()
+
+    # Compaction actually shrank raft.wal on disk and created snapshot.dat!
+    assert (tmp_path / "snapshot.dat").exists()
+    assert wal_size_after < wal_size_before
+
+    wal2 = FileWalStorage(tmp_path, fsync=True)
+    loaded = await wal2.load()
+    await wal2.close()
+    assert loaded.snapshot == snap
+    assert loaded.hard_state == HardState(current_term=2, voted_for="n1")
+    assert [e.index for e in loaded.entries] == [16, 17, 18, 19, 20]
+
+
+async def test_wal_crash_between_snapshot_replace_and_wal_rewrite(tmp_path: Path) -> None:
+    # Write 10 uncompacted WAL entries
+    wal = FileWalStorage(tmp_path, fsync=True)
+    await wal.load()
+    for i in range(1, 11):
+        await wal.persist(hard_state=HardState(1, "n1"), entries=(_cmd(i, 1, f"v{i}".encode()),))
+    old_wal_bytes = (tmp_path / "raft.wal").read_bytes()
+
+    # Perform compaction to produce a valid snapshot.dat, then restore the OLD uncompacted raft.wal
+    # to simulate a crash right after os.replace(snapshot.tmp -> snapshot.dat) before WAL rewrite.
+    snap = Snapshot(last_included_index=6, last_included_term=1, data=b"snap-6")
+    await wal.persist(snapshot=snap)
+    await wal.close()
+    (tmp_path / "raft.wal").write_bytes(old_wal_bytes)
+
+    wal2 = FileWalStorage(tmp_path, fsync=True)
+    loaded = await wal2.load()
+    await wal2.close()
+    assert loaded.snapshot == snap
+    assert [e.index for e in loaded.entries] == [7, 8, 9, 10]
+
+
+async def test_wal_corrupt_snapshot_raises(tmp_path: Path) -> None:
+    wal = FileWalStorage(tmp_path, fsync=True)
+    await wal.load()
+    await wal.persist(snapshot=Snapshot(1, 1, b"abc"))
+    await wal.close()
+
+    snap_path = tmp_path / "snapshot.dat"
+    raw = bytearray(snap_path.read_bytes())
+    raw[-1] ^= 0xFF
+    snap_path.write_bytes(bytes(raw))
+
+    wal2 = FileWalStorage(tmp_path, fsync=True)
+    try:
+        with pytest.raises(WalCorruptionError, match="Snapshot CRC32 mismatch"):
+            await wal2.load()
+    finally:
+        await wal2.close()
+
+
+# --- 3. RPC Codec for InstallSnapshot ---
+
+
+def test_rpc_codec_install_snapshot_round_trip() -> None:
+    req = InstallSnapshotRequest(
+        term=3,
+        leader_id="n1",
+        last_included_index=42,
+        last_included_term=2,
+        offset=128,
+        data=b"\x00\x01snapshot-chunk\xff",
+        done=False,
+    )
+    resp = InstallSnapshotResponse(term=3, last_included_index=42)
+    assert decode_rpc(encode_rpc("n1", req)) == ("n1", req)
+    assert decode_rpc(encode_rpc("n2", resp)) == ("n2", resp)
+
+
+# --- 4. DES RaftCore Snapshotting & InstallSnapshot (Figure 13) ---
+
+
+def test_local_snapshot_compaction_validation_and_tail() -> None:
+    with pytest.raises(ValueError, match="snapshot_threshold_entries"):
+        RaftConfig(snapshot_threshold_entries=0)
+
+    cluster = SimulatedCluster(("n1",), seed=1)
+    cluster.start_all()
+    assert cluster.run_until(lambda: cluster.single_leader() == "n1", max_ms=1_000)
+
+    for i in range(5):
+        p = cluster.submit("n1", f"c{i}".encode())
+        assert cluster.run_until(lambda p=p: p in cluster.committed_proposals, max_ms=1_000)  # type: ignore[misc]
+
+    node = cluster.node("n1")
+    last_idx = node.last_applied
+    assert last_idx == 6  # index 1 NOOP + 5 commands
+
+    # Reject snapshotting beyond last_applied
+    with pytest.raises(ValueError, match="beyond last_applied"):
+        node.step(
+            TakeSnapshotEvent(now_ms=cluster.now_ms, last_included_index=last_idx + 1, data=b"x")
+        )
+
+    # Compact at index 4 (keeping tail 5, 6)
+    cluster.take_snapshot("n1", last_included_index=4, data=b"snap-4")
+    cluster.run_for_ms(50)
+    assert node.snapshot_index == 4
+    assert node.status().snapshot_index == 4
+    assert [e.index for e in node.log] == [4, 5, 6]
+    assert [e.index for e in cluster.storage("n1").entries] == [5, 6]
+
+    # Stale snapshot <= snapshot_index is a clean no-op
+    assert (
+        node.step(TakeSnapshotEvent(now_ms=cluster.now_ms, last_included_index=3, data=b"old"))
+        == []
+    )
+
+
+def test_lagged_follower_catches_up_via_install_snapshot_and_tail() -> None:
+    nodes = ("n1", "n2", "n3")
+    cluster = SimulatedCluster(nodes, seed=55)
+    cluster.start_all()
+    assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=3_000)
+
+    leader = cluster.single_leader()
+    assert leader is not None
+    lagged = next(n for n in nodes if n != leader)
+
+    # Isolate lagged follower while leader + other peer commit 10 commands
+    cluster.isolate(lagged)
+    for i in range(10):
+        pid = cluster.submit(leader, f"pre-{i}".encode())
+        assert cluster.run_until(lambda pid=pid: pid in cluster.committed_proposals, max_ms=2_000)  # type: ignore[misc]
+
+    # Compact leader at index 8 (dropping indices 1..8 from leader's log)
+    snap_idx = 8
+    cluster.take_snapshot(leader, last_included_index=snap_idx, data=b"kv-state-at-8")
+    cluster.run_for_ms(50)
+    assert cluster.node(leader).snapshot_index == snap_idx
+
+    # Commit 4 more commands AFTER the snapshot
+    for i in range(4):
+        pid = cluster.submit(leader, f"post-{i}".encode())
+        assert cluster.run_until(lambda pid=pid: pid in cluster.committed_proposals, max_ms=2_000)  # type: ignore[misc]
+
+    # Heal lagged follower -> MUST receive InstallSnapshotRequest, then tail AppendEntries!
+    cluster.heal_all()
+    assert cluster.run_until(
+        lambda: (
+            len(cluster.installed_snapshots[lagged]) >= 1
+            and cluster.node(lagged).last_applied == cluster.node(leader).commit_index
+        ),
+        max_ms=5_000,
+    )
+
+    assert any(
+        m.src == leader and m.dst == lagged and isinstance(m.message, InstallSnapshotRequest)
+        for m in cluster.sent_messages
+    )
+    assert cluster.installed_snapshots[lagged][-1].last_included_index == snap_idx
+    assert cluster.installed_snapshots[lagged][-1].data == b"kv-state-at-8"
+    assert cluster.node(lagged).log == cluster.node(leader).log
+    assert cluster.storage(lagged).snapshot == cluster.installed_snapshots[lagged][-1]
+
+
+def test_compacted_node_restarts_and_wins_election() -> None:
+    # n1 & n2 compacted up to index 20 (term 3) with empty tail; n3 has stale uncompacted log to 5
+    snap = Snapshot(last_included_index=20, last_included_term=3, data=b"state-20")
+    initial = {
+        "n1": PersistedState(HardState(current_term=3), (), snapshot=snap),
+        "n2": PersistedState(HardState(current_term=3), (), snapshot=snap),
+        "n3": PersistedState(
+            HardState(current_term=3),
+            tuple(_cmd(i, 3, b"old") for i in range(1, 6)),
+        ),
+    }
+    cluster = SimulatedCluster(("n1", "n2", "n3"), seed=19, initial_storage=initial)
+    cluster.start_all()
+    assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=3_000)
+
+    leader = cluster.single_leader()
+    assert leader in ("n1", "n2")  # n3 cannot win (§5.4.1)
+
+    # n3 catches up via InstallSnapshot + leader's new NOOP at index 21
+    assert cluster.run_until(
+        lambda: cluster.node("n3").snapshot_index == 20 and cluster.node("n3").commit_index >= 21,
+        max_ms=3_000,
+    )
+
+
+def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> None:
+    # 1. Multi-chunk InstallSnapshot reassembly + Figure 13 #6 (retain matching suffix)
+    follower = RaftCore(
+        "n2",
+        ["n1", "n3"],
+        config=RaftConfig(pre_vote=False),
+        persisted=PersistedState(
+            HardState(current_term=2),
+            (_cmd(1, 1, b"a"), _cmd(2, 2, b"b"), _cmd(3, 2, b"c")),
+        ),
+    )
+    eff_c1 = follower.step(
+        RpcReceivedEvent(
+            now_ms=10,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=2,
+                leader_id="n1",
+                last_included_index=2,
+                last_included_term=2,
+                offset=0,
+                data=b"part1-",
+                done=False,
+            ),
+        )
+    )
+    assert not any(isinstance(e, InstallSnapshotEffect) for e in eff_c1)
+
+    eff_c2 = follower.step(
+        RpcReceivedEvent(
+            now_ms=20,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=2,
+                leader_id="n1",
+                last_included_index=2,
+                last_included_term=2,
+                offset=6,
+                data=b"part2",
+                done=True,
+            ),
+        )
+    )
+    assert isinstance(eff_c2[0], PersistEffect)
+    assert eff_c2[0].snapshot == Snapshot(2, 2, b"part1-part2")
+    assert any(isinstance(e, InstallSnapshotEffect) for e in eff_c2)
+    # Matching suffix entry at index 3 was RETAINED (Figure 13 #6)!
+    assert [e.index for e in follower.log] == [2, 3]
+    assert follower.log[1] == _cmd(3, 2, b"c")
+    assert follower.commit_index == 2
+
+    # 2. Stale InstallSnapshot (last_included_index <= commit_index) ignored cleanly
+    eff_stale = follower.step(
+        RpcReceivedEvent(
+            now_ms=30,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=2,
+                leader_id="n1",
+                last_included_index=1,
+                last_included_term=1,
+                offset=0,
+                data=b"old",
+                done=True,
+            ),
+        )
+    )
+    assert not any(isinstance(e, InstallSnapshotEffect) for e in eff_stale)
+    assert follower.snapshot_index == 2
+
+    # 3. Stale overlapping AppendEntries behind snapshot boundary handled safely
+    eff_ae = follower.step(
+        RpcReceivedEvent(
+            now_ms=40,
+            sender="n1",
+            message=AppendEntriesRequest(
+                term=2,
+                leader_id="n1",
+                prev_log_index=0,
+                prev_log_term=0,
+                entries=(_cmd(1, 1, b"a"), _cmd(2, 2, b"b"), _cmd(3, 2, b"c"), _cmd(4, 2, b"d")),
+                leader_commit=4,
+            ),
+        )
+    )
+    resp_ae = next(e.message for e in eff_ae if isinstance(e, SendRpcEffect))
+    assert resp_ae == AppendEntriesResponse(term=2, success=True, match_index=4)
+    assert [e.index for e in follower.log] == [2, 3, 4]
+
+    # 4. Figure 13 #7: conflicting log discarded entirely on higher snapshot
+    eff_discard = follower.step(
+        RpcReceivedEvent(
+            now_ms=50,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=5,
+                leader_id="n1",
+                last_included_index=10,
+                last_included_term=5,
+                offset=0,
+                data=b"fresh-10",
+                done=True,
+            ),
+        )
+    )
+    assert any(isinstance(e, InstallSnapshotEffect) for e in eff_discard)
+    assert [e.index for e in follower.log] == [10]
+    assert follower.commit_index == 10
+
+    # 5. Completely behind-snapshot AppendEntriesRequest returns success with snapshot_index
+    eff_behind = follower.step(
+        RpcReceivedEvent(
+            now_ms=55,
+            sender="n1",
+            message=AppendEntriesRequest(
+                term=5,
+                leader_id="n1",
+                prev_log_index=0,
+                prev_log_term=0,
+                entries=(_cmd(1, 1, b"old"),),
+                leader_commit=1,
+            ),
+        )
+    )
+    resp_behind = next(e.message for e in eff_behind if isinstance(e, SendRpcEffect))
+    assert resp_behind == AppendEntriesResponse(term=5, success=True, match_index=10)
+
+    # 6. Stale-term InstallSnapshotRequest rejected & bad-offset chunk rejected
+    eff_old_term = follower.step(
+        RpcReceivedEvent(
+            now_ms=60,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=2,
+                leader_id="n1",
+                last_included_index=12,
+                last_included_term=2,
+                offset=0,
+                data=b"old",
+                done=True,
+            ),
+        )
+    )
+    resp_old = next(e.message for e in eff_old_term if isinstance(e, SendRpcEffect))
+    assert resp_old == InstallSnapshotResponse(term=5, last_included_index=0)
+
+    eff_bad_off = follower.step(
+        RpcReceivedEvent(
+            now_ms=65,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=5,
+                leader_id="n1",
+                last_included_index=15,
+                last_included_term=5,
+                offset=99,
+                data=b"bad",
+                done=True,
+            ),
+        )
+    )
+    resp_bad = next(e.message for e in eff_bad_off if isinstance(e, SendRpcEffect))
+    assert resp_bad == InstallSnapshotResponse(term=5, last_included_index=0)
+
+    # 7. Leader steps down on higher-term InstallSnapshotResponse and ignores stale-term reply
+    leader = RaftCore(
+        "n1",
+        ["n2", "n3"],
+        config=RaftConfig(pre_vote=False),
+        persisted=PersistedState(HardState(current_term=3), ()),
+    )
+    leader._role = Role.LEADER
+    leader._leader_id = "n1"
+    leader._next_index = {"n2": 1, "n3": 1}
+    leader._match_index = {"n2": 0, "n3": 0}
+    assert (
+        leader.step(
+            RpcReceivedEvent(
+                now_ms=70,
+                sender="n2",
+                message=InstallSnapshotResponse(term=2, last_included_index=1),
+            )
+        )
+        == []
+    )
+    eff_stepdown = leader.step(
+        RpcReceivedEvent(
+            now_ms=75,
+            sender="n2",
+            message=InstallSnapshotResponse(term=6, last_included_index=0),
+        )
+    )
+    assert leader.role is Role.FOLLOWER
+    assert leader.current_term == 6
+    assert isinstance(eff_stepdown[0], PersistEffect)
+
+
+# --- 5. Real Asyncio E2E Auto-Compaction + InstallSnapshot over TCP + WAL ---
+
+
+async def test_e2e_kv_auto_compaction_and_install_snapshot_catch_up(tmp_path: Path) -> None:
+    node_ids = ("n1", "n2", "n3")
+    cfg = RaftConfig(
+        election_timeout_min_ms=100,
+        election_timeout_max_ms=180,
+        heartbeat_interval_ms=30,
+        pre_vote=True,
+        snapshot_threshold_entries=5,
+    )
+    transports: dict[NodeId, AsyncioTcpTransport] = {
+        nid: AsyncioTcpTransport(nid, "127.0.0.1", 0, {}, reconnect_delay_s=0.02)
+        for nid in node_ids
+    }
+    storages: dict[NodeId, FileWalStorage] = {
+        nid: FileWalStorage(tmp_path / nid, fsync=False) for nid in node_ids
+    }
+    sms: dict[NodeId, KVStateMachine] = {nid: KVStateMachine() for nid in node_ids}
+    raft_nodes: dict[NodeId, object] = {}
+    kv_nodes: dict[NodeId, KVNode] = {}
+
+    from raft import RaftNode
+
+    typed_raft: dict[NodeId, RaftNode] = {}
+
+    for t in transports.values():
+        await t.start()
+    try:
+        for nid, t in transports.items():
+            for peer_id, peer_t in transports.items():
+                if peer_id != nid:
+                    t.update_peer_addr(peer_id, ("127.0.0.1", peer_t.bound_port))
+
+        for i, nid in enumerate(node_ids):
+            rn = RaftNode(
+                nid,
+                [p for p in node_ids if p != nid],
+                sms[nid],
+                storages[nid],
+                transports[nid],
+                config=cfg,
+                rng=random.Random(30 + i),
+            )
+            await rn.start()
+            typed_raft[nid] = rn
+            raft_nodes[nid] = rn
+            kv_nodes[nid] = KVNode(nid, rn, sms[nid])
+
+        # Wait for initial leader
+        deadline = asyncio.get_running_loop().time() + 3.0
+        leader: NodeId | None = None
+        while asyncio.get_running_loop().time() < deadline:
+            leaders = [nid for nid, rn in typed_raft.items() if rn.status().role is Role.LEADER]
+            if len(leaders) == 1:
+                leader = leaders[0]
+                break
+            await asyncio.sleep(0.01)
+        assert leader is not None
+
+        # Stop one follower completely before writing 10 KV keys
+        lagged = next(n for n in node_ids if n != leader)
+        lagged_port = transports[lagged].bound_port
+        await typed_raft[lagged].stop()
+        await transports[lagged].stop()
+        await storages[lagged].close()
+
+        client = KVClient(kv_nodes, client_id="snap-c1", max_retries=10, retry_delay=0.03)
+        for i in range(10):
+            await client.put(f"k{i}", f"val-{i}".encode())
+
+        # Auto-compaction MUST have triggered on the leader!
+        assert typed_raft[leader].status().snapshot_index >= 5
+        assert (tmp_path / leader / "snapshot.dat").exists()
+
+        # On-demand compact_log() also works cleanly
+        snap = await typed_raft[leader].compact_log()
+        assert snap is None or snap.last_included_index >= 5
+
+        # Bring lagged follower back online -> catches up via InstallSnapshot over TCP!
+        transports[lagged] = AsyncioTcpTransport(
+            lagged, "127.0.0.1", lagged_port, {}, reconnect_delay_s=0.02
+        )
+        await transports[lagged].start()
+        for peer_id in node_ids:
+            if peer_id != lagged:
+                transports[lagged].update_peer_addr(
+                    peer_id, ("127.0.0.1", transports[peer_id].bound_port)
+                )
+        storages[lagged] = FileWalStorage(tmp_path / lagged, fsync=False)
+        sms[lagged] = KVStateMachine()
+        typed_raft[lagged] = RaftNode(
+            lagged,
+            [p for p in node_ids if p != lagged],
+            sms[lagged],
+            storages[lagged],
+            transports[lagged],
+            config=cfg,
+            rng=random.Random(99),
+        )
+        kv_nodes[lagged] = KVNode(lagged, typed_raft[lagged], sms[lagged])
+        await typed_raft[lagged].start()
+
+        # Wait for lagged follower to restore snapshot and catch up all 10 keys
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while asyncio.get_running_loop().time() < deadline:
+            if typed_raft[lagged].status().snapshot_index >= 5 and sms[lagged].get_local(
+                "k9"
+            ) == VersionedValue(b"val-9", 10):
+                break
+            await asyncio.sleep(0.02)
+        assert typed_raft[lagged].status().snapshot_index >= 5
+        for i in range(10):
+            assert sms[lagged].get_local(f"k{i}") == VersionedValue(f"val-{i}".encode(), i + 1)
+
+        # Kill old leader -> remaining nodes (including snapshot-restored lagged) serve reads & CAS!
+        await typed_raft[leader].stop()
+        await transports[leader].stop()
+        await storages[leader].close()
+
+        assert await client.get("k9") == VersionedValue(b"val-9", 10)
+        cas_res = await client.cas("k9", expected_version=10, new_value=b"val-9-updated")
+        assert cas_res == CasResult(swapped=True, current=VersionedValue(b"val-9-updated", 11))
+    finally:
+        for rn in typed_raft.values():
+            await rn.stop()
+        for t in transports.values():
+            await t.stop()
+        for s in storages.values():
+            await s.close()
