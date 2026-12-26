@@ -16,16 +16,18 @@ Closely follows Ongaro & Ousterhout's [*In Search of an Understandable Consensus
 
 ```text
 src/
-├── raft/
-│   ├── types.py             # Frozen RPC, LogEntry, Snapshot, HardState, and RaftError types
-│   ├── interfaces.py        # Protocols: StateMachine, Storage, Transport, RaftNodeProtocol
-│   ├── core.py              # Pure sans-I/O deterministic RaftCore (RaftEvent -> [RaftEffect])
-│   ├── node.py              # Single-actor asyncio RaftNode (strict Persist-Before-Send)
-│   ├── storage/wal.py       # Atomic CRC32 FileWalStorage (1-worker thread executor) & InMemoryStorage
-│   └── transport/
-│       ├── codec.py         # Stdlib JSON/base64 wire codec
-│       └── tcp.py           # Length-prefixed AsyncioTcpTransport (bounded drop-on-full queues)
-└── kv_app/                  # Sample linearizable replicated KV store (Put/Get/Delete/CAS)
+└── raft/                    # Installable Raft consensus library (PEP 561 typed)
+    ├── py.typed             # Type-checking marker for downstream mypy/pyright users
+    ├── types.py             # Frozen RPC, LogEntry, Snapshot, HardState, and RaftError types
+    ├── interfaces.py        # Protocols: StateMachine, Storage, Transport, RaftNodeProtocol
+    ├── core.py              # Pure sans-I/O deterministic RaftCore (RaftEvent -> [RaftEffect])
+    ├── node.py              # Single-actor asyncio RaftNode (strict Persist-Before-Send)
+    ├── storage/wal.py       # Atomic CRC32 FileWalStorage (1-worker thread executor) & InMemoryStorage
+    └── transport/
+        ├── codec.py         # Stdlib JSON/base64 wire codec
+        └── tcp.py           # Length-prefixed AsyncioTcpTransport (bounded drop-on-full queues)
+examples/
+└── kv_app/                  # Sample linearizable replicated KV store (not bundled in wheel)
     ├── commands.py          # Strict command/result codecs & validation
     ├── state_machine.py     # In-memory KVStateMachine + client dedup sessions + snapshots
     ├── server.py            # KVNode adapter with read_barrier stale-read guard
@@ -38,6 +40,8 @@ tests/
 │   └── linearizability.py   # Per-key compositional Wing & Gong linearizability checker
 ├── app/                     # KV unit, negative, integration, Hypothesis & real-Raft E2E tests
 └── raft/                    # Elections, Figure 7/8, partitions, WAL, TCP, snapshots, membership, fuzz
+docs/
+└── PLAN.md                  # Detailed design log and failure matrix
 ```
 
 ### Key Design Invariants
@@ -58,12 +62,14 @@ uv sync --python 3.12 --group dev
 .venv/bin/pytest --cov=kv_app --cov=raft.core --cov-branch --cov-report=term-missing -v
 
 # Strict static typing & linting
-.venv/bin/mypy src tests
-.venv/bin/ruff check src tests
-.venv/bin/ruff format --check src tests
+.venv/bin/mypy src examples tests
+.venv/bin/ruff check src examples tests
+.venv/bin/ruff format --check src examples tests
 ```
 
 ### Minimal Usage Example (3-Node Local KV Cluster)
+Save as a script and run from the repo root with `PYTHONPATH=examples .venv/bin/python demo.py`:
+
 ```python
 import asyncio
 from pathlib import Path
@@ -115,4 +121,5 @@ asyncio.run(main())
 - Diego Ongaro & John Ousterhout, [*In Search of an Understandable Consensus Algorithm (Extended Version)*](https://raft.github.io/raft.pdf) (USENIX ATC 2014)
 - Diego Ongaro, *Consensus: Bridging Theory and Practice* (Stanford PhD Dissertation, 2014) + July 2015 single-server membership erratum
 - Architectural inspiration: [`etcd/raft`](https://github.com/etcd-io/raft) (sans-I/O core), [`MicroRaft`](https://github.com/MicroRaft/MicroRaft) (single-threaded actor model), [`LogCabin`](https://github.com/logcabin/logcabin), and Jon Gjengset's [*Students' Guide to Raft*](https://thesquareplanet.com/blog/students-guide-to-raft/)
-- Detailed design log and failure matrix: [PLAN.md](PLAN.md)
+- Detailed design log and failure matrix: [docs/PLAN.md](docs/PLAN.md)
+- License: [MIT](LICENSE)

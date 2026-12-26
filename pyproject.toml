@@ -2,8 +2,15 @@
 name = "pyraft-asyncio"
 version = "0.1.0"
 description = "Standard-compliant Python asyncio Raft consensus module with sans-I/O core"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/mirec-m/pyraft-asyncio"
+Issues = "https://github.com/mirec-m/pyraft-asyncio/issues"
 
 [dependency-groups]
 dev = [
@@ -20,26 +27,28 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/raft", "src/kv_app"]
+packages = ["src/raft"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src", "examples"]
 testpaths = ["tests"]
 
 [tool.mypy]
 strict = true
 python_version = "3.12"
-mypy_path = "src"
+mypy_path = ["src", "examples"]
 explicit_package_bases = true
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+src = ["src", "examples"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
 [tool.coverage.run]
 branch = true
-source = ["src/kv_app", "src/raft"]
+source = ["examples/kv_app", "src/raft"]
