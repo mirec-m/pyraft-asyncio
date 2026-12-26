@@ -78,6 +78,22 @@ def test_indeterminate_operations_applied_or_skipped() -> None:
     ]
     assert check_kv_linearizability(h_skipped).ok is True
 
+    # Indeterminate put with globally skipped version (e.g. version=4 due to other keys) passes
+    h_skipped_ver = [
+        HistoryOp(1, "k", "put", (b"v1",), 10, 30, None, indeterminate=True),
+        HistoryOp(2, "k", "get", (), 40, 50, VersionedValue(b"v1", 4)),
+        HistoryOp(3, "k", "get", (), 60, 70, VersionedValue(b"v1", 4)),
+    ]
+    assert check_kv_linearizability(h_skipped_ver).ok is True
+
+    # Two reads after a single indeterminate put cannot observe different versions!
+    h_version_drift = [
+        HistoryOp(1, "k", "put", (b"v1",), 10, 30, None, indeterminate=True),
+        HistoryOp(2, "k", "get", (), 40, 50, VersionedValue(b"v1", 2)),
+        HistoryOp(3, "k", "get", (), 60, 70, VersionedValue(b"v1", 3)),
+    ]
+    assert check_kv_linearizability(h_version_drift).ok is False
+
     # Indeterminate put followed by impossible value still FAILS
     h_bad = [
         HistoryOp(1, "k", "put", (b"v1",), 10, 30, None, indeterminate=True),

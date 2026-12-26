@@ -109,3 +109,16 @@ Each slice follows **write tests → confirm red → implement slice → confirm
 | **Crash & Restart** | Abrupt kill/restart of followers, leader, rolling restarts; verify atomic `persist()` before reply. | No double-voting after restart; committed entries survive and replay cleanly. |
 | **Client & Linearizability (§8)** | Follower redirect; leader crash after commit before reply + retry (`CAS`/`PUT`/`DELETE`); stale read attempt before `last_applied`. | Exact at-most-once mutations; per-key **Linearizability**. |
 | **Async Lifecycle & Backpressure** | Rapid concurrent submits; stalled/dead peer outbound queue saturation; `stop()` during active election/persist. | Zero leaked tasks; dead peer never blocks leader actor. |
+
+---
+
+## 5. Completion Status
+
+All planned phases are implemented and verified:
+- **Phase 0 & Phase 1:** Python 3.12 toolchain, Raft contracts, linearizable `kv_app`, `FakeRaftCluster`, unit/negative/integration/Hypothesis tests.
+- **Phase 2/3 Slices 1–4:** Synchronous DES simulator, mutation-tested Figure 3 `RaftInvariantMonitor`, sans-I/O `RaftCore` (elections, Pre-Vote, replication, leader `NOOP`, fast conflict backtracking, Figure 7, Figure 8, partitions, crash/restart, read barriers), single-actor `asyncio` `RaftNode`, atomic CRC32 `FileWalStorage`, length-prefixed `AsyncioTcpTransport`, per-key `LinearizabilityChecker`, and real-Raft E2E `kv_app` integration.
+- **Phase 4A:** Log Compaction & Snapshotting (§7 / Figure 13 `InstallSnapshot`, on-disk WAL shrink, `KVStateMachine` session-preserving snapshots, automatic threshold & on-demand compaction).
+- **Phase 4B:** Single-server Dynamic Membership Changes (Dissertation §4.1 + July 2015 Erratum, `join=True` joining nodes, leader self-removal §4.2.2, snapshot voter persistence).
+- **Phase 4C:** Zero-log-write ReadIndex (§6.4 with `heartbeat_ctx`) and Check-Quorum (§9.6 isolated leader self-step-down).
+- **Phase 4D:** Large-scale seeded DES chaos fuzzing + dynamic membership/snapshot chaos + Hypothesis shrinking fault-schedule fuzzer (`tests/raft/test_simulation_fuzz.py`).
+

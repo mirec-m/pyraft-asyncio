@@ -33,26 +33,47 @@ class LinearizabilityResult:
     detail: str = ""
 
 
-# Model state per key: (exists, value, version, version_floor)
+# Model state per key: (exists, value, bound_version_or_None_if_indeterminate, version_floor)
 _KeyState = tuple[bool, bytes | None, int | None, int]
+
+
+def _matches_current(
+    observed: VersionedValue | None,
+    exists: bool,
+    val: bytes | None,
+    ver: int | None,
+    floor: int,
+) -> tuple[bool, int | None, int]:
+    """Check if `observed` matches `(exists, val, ver, floor)`, binding `ver` if unbound."""
+    if not exists:
+        return (observed is None, None, floor)
+    if observed is None or observed.value != val:
+        return (False, ver, floor)
+    if ver is not None:
+        return (observed.version == ver, ver, floor)
+    # Unbound version from an indeterminate write: must be strictly > floor; bind it now.
+    if observed.version <= floor:
+        return (False, ver, floor)
+    return (True, observed.version, observed.version)
 
 
 def _apply_if_valid(op: HistoryOp, state: _KeyState) -> _KeyState | None:
     """Return next per-key state if `op` can linearize right now with `op.result`, else None."""
     exists, val, ver, floor = state
-    current = VersionedValue(val, ver) if exists and val is not None and ver is not None else None
 
     if op.kind == "get":
-        if op.result != current:
+        ok, bound_ver, new_floor = _matches_current(op.result, exists, val, ver, floor)
+        if not ok:
             return None
-        return state
+        return (exists, val, bound_ver, new_floor)
 
     if op.kind == "put":
         (new_val,) = op.args
         res = op.result
         if not isinstance(res, PutResult):
             return None
-        if res.previous != current or res.version <= floor:
+        ok, _, new_floor = _matches_current(res.previous, exists, val, ver, floor)
+        if not ok or res.version <= new_floor:
             return None
         return (True, new_val, res.version, res.version)
 
@@ -60,27 +81,54 @@ def _apply_if_valid(op: HistoryOp, state: _KeyState) -> _KeyState | None:
         res = op.result
         if not isinstance(res, DeleteResult):
             return None
-        if res.existed != exists or res.previous != current:
+        if res.existed != exists:
             return None
-        return (False, None, None, floor)
+        ok, _, new_floor = _matches_current(res.previous, exists, val, ver, floor)
+        if not ok:
+            return None
+        return (False, None, None, new_floor)
 
     if op.kind == "cas":
         expected_version, new_val = op.args
         res = op.result
         if not isinstance(res, CasResult):
             return None
-        matched = (expected_version is None and current is None) or (
-            current is not None and expected_version == current.version
-        )
-        if matched:
-            if not res.swapped or res.current is None:
+        if not exists:
+            if expected_version is None:
+                if not res.swapped or res.current is None:
+                    return None
+                if res.current.value != new_val or res.current.version <= floor:
+                    return None
+                return (True, new_val, res.current.version, res.current.version)
+            if res.swapped or res.current is not None:
                 return None
-            if res.current.value != new_val or res.current.version <= floor:
+            return state
+
+        # Key currently exists.
+        if ver is not None:
+            matched = expected_version == ver
+            if matched:
+                if not res.swapped or res.current is None:
+                    return None
+                if res.current.value != new_val or res.current.version <= floor:
+                    return None
+                return (True, new_val, res.current.version, res.current.version)
+            ok, _, _ = _matches_current(res.current, exists, val, ver, floor)
+            if res.swapped or not ok:
+                return None
+            return state
+
+        # Key exists with unbound version (> floor) from an indeterminate write.
+        if res.swapped:
+            if expected_version is None or expected_version <= floor or res.current is None:
+                return None
+            if res.current.value != new_val or res.current.version <= expected_version:
                 return None
             return (True, new_val, res.current.version, res.current.version)
-        if res.swapped or res.current != current:
+        ok, bound_ver, new_floor = _matches_current(res.current, exists, val, ver, floor)
+        if not ok or (bound_ver is not None and expected_version == bound_ver):
             return None
-        return state
+        return (exists, val, bound_ver, new_floor)
 
     raise ValueError(f"Unknown op kind: {op.kind!r}")
 
@@ -102,7 +150,7 @@ def _check_single_key(key: str, ops: Sequence[HistoryOp]) -> LinearizabilityResu
         if memo_key in visited:
             return False
 
-        # Find earliest completion time among remaining non-indeterminate (or all) ops.
+        # Find earliest completion time among remaining ops.
         min_complete: int | None = None
         for i in range(n):
             if remaining & (1 << i):
@@ -117,26 +165,36 @@ def _check_single_key(key: str, ops: Sequence[HistoryOp]) -> LinearizabilityResu
                 continue
             op = ops[i]
             if op.indeterminate:
-                # Indeterminate ops may take effect at any valid point OR never take effect.
+                # Indeterminate ops may never take effect OR take effect with version > floor.
                 if _dfs(remaining ^ bit, state):
                     return True
                 if op.invoke_ns <= min_complete and op.kind in ("put", "delete", "cas"):
-                    # Could have mutated to an unknown version > floor (for put/cas) or deleted.
+                    min_floor = state[3] + 1 if (state[0] and state[2] is None) else state[3]
                     if op.kind == "put":
                         (new_val,) = op.args
-                        if _dfs(remaining ^ bit, (True, new_val, state[3] + 1, state[3] + 1)):
+                        if _dfs(remaining ^ bit, (True, new_val, None, min_floor)):
                             return True
                     elif op.kind == "delete":
-                        if _dfs(remaining ^ bit, (False, None, None, state[3])):
+                        if _dfs(remaining ^ bit, (False, None, None, min_floor)):
                             return True
                     elif op.kind == "cas":
                         expected_version, new_val = op.args
-                        matched = (expected_version is None and not state[0]) or (
-                            state[0] and expected_version == state[2]
+                        can_match = (
+                            (expected_version is None and not state[0])
+                            or (state[0] and state[2] is not None and expected_version == state[2])
+                            or (
+                                state[0]
+                                and state[2] is None
+                                and expected_version is not None
+                                and expected_version > state[3]
+                            )
                         )
-                        if matched and _dfs(
-                            remaining ^ bit, (True, new_val, state[3] + 1, state[3] + 1)
-                        ):
+                        next_floor = (
+                            expected_version
+                            if (state[0] and state[2] is None and expected_version is not None)
+                            else min_floor
+                        )
+                        if can_match and _dfs(remaining ^ bit, (True, new_val, None, next_floor)):
                             return True
                 continue
 

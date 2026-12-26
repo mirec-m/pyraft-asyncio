@@ -34,6 +34,7 @@ from raft.core import (
     StartEvent,
     TakeSnapshotEvent,
 )
+from raft.interfaces import StateMachine
 from raft.types import (
     EntryKind,
     HardState,
@@ -121,6 +122,7 @@ class SimulatedCluster:
         raft_config: RaftConfig | Mapping[NodeId, RaftConfig] | None = None,
         network_config: NetworkConfig | None = None,
         initial_storage: Mapping[NodeId, PersistedState] | None = None,
+        sm_factory: Callable[[], StateMachine] | None = None,
     ) -> None:
         if not node_ids:
             raise ValueError("node_ids must be non-empty")
@@ -168,12 +170,25 @@ class SimulatedCluster:
         self.rejected_config_changes: dict[int, tuple[str, NodeId | None]] = {}
         self.installed_snapshots: dict[NodeId, list[Snapshot]] = {nid: [] for nid in self.node_ids}
         self._joined_nodes: set[NodeId] = set()
+        self._sm_factory = sm_factory
+        self.state_machines: dict[NodeId, StateMachine] = {}
+        self.applied_results: dict[tuple[NodeId, LogIndex], bytes] = {}
 
         for nid in self.node_ids:
             self._nodes[nid] = self._make_core(nid)
+            self._init_sm(nid)
             self._up[nid] = True
             self._active_election_timer[nid] = None
             self._active_heartbeat_timer[nid] = None
+
+    def _init_sm(self, node_id: NodeId) -> None:
+        if self._sm_factory is None:
+            return
+        sm = self._sm_factory()
+        snap = self._storages[node_id].snapshot
+        if snap is not None:
+            sm.restore(snap.last_included_index, snap.data)
+        self.state_machines[node_id] = sm
 
     def _make_core(self, node_id: NodeId) -> RaftCore:
         peers = tuple(n for n in self.node_ids if n != node_id)
@@ -211,6 +226,7 @@ class SimulatedCluster:
             rng=node_rng,
             join=True,
         )
+        self._init_sm(node_id)
         self._up[node_id] = True
         self._active_election_timer[node_id] = None
         self._active_heartbeat_timer[node_id] = None
@@ -310,6 +326,7 @@ class SimulatedCluster:
     def restart_node(self, node_id: NodeId) -> None:
         """Restart node from durable SimStorage and deliver StartEvent."""
         self._nodes[node_id] = self._make_core(node_id)
+        self._init_sm(node_id)
         self._up[node_id] = True
         self._active_election_timer[node_id] = None
         self._active_heartbeat_timer[node_id] = None
@@ -422,9 +439,21 @@ class SimulatedCluster:
                     self._storages[target].apply_persist(effect)
                 case InstallSnapshotEffect():
                     self.installed_snapshots[target].append(effect.snapshot)
+                    if target in self.state_machines:
+                        self.state_machines[target].restore(
+                            effect.snapshot.last_included_index,
+                            effect.snapshot.data,
+                        )
                 case ApplyEntriesEffect():
                     self.monitor.record_applied(target, effect.entries)
                     self.applied_logs[target].extend(effect.entries)
+                    if target in self.state_machines:
+                        sm = self.state_machines[target]
+                        for entry in effect.entries:
+                            if entry.kind is EntryKind.COMMAND:
+                                self.applied_results[(target, entry.index)] = sm.apply(
+                                    entry.index, entry.command
+                                )
                 case ProposalCommittedEffect():
                     self.committed_proposals[effect.proposal_id] = (effect.index, effect.term)
                 case RejectProposalEffect():
