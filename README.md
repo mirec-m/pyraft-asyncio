@@ -6,7 +6,7 @@ A standard-compliant, zero-runtime-dependency **Python 3.12+ `asyncio` Raft** co
 
 Closely follows Ongaro & Ousterhout's [*In Search of an Understandable Consensus Algorithm (Extended Version)*](https://raft.github.io/raft.pdf) and Diego Ongaro's PhD Dissertation (*Consensus: Bridging Theory and Practice*):
 
-- **Core Consensus (Figure 2, §5, §8):** Leader election with randomized timeouts, §5.4.1 log up-to-dateness, single-vote-per-term durability, `AppendEntries` replication, leader `NOOP` entry on election, non-truncating matching-prefix preservation on reordered RPCs, fast conflict backtracking (`XLen`/`XTerm`/`XIndex`), and strict Figure 8 commit rules (§5.4.2).
+- **Core Consensus (Figure 2, §5, §8):** Leader election with randomized timeouts, §5.4.1 log up-to-dateness, single-vote-per-term durability, `AppendEntries` replication with **optimistic pipelining** (`pipeline=True`, bounded `max_inflight_msgs` window, Probe vs. Replicate recovery) and **opportunistic group-commit batching** (`max_batch_size`), leader `NOOP` entry on election, non-truncating matching-prefix preservation on reordered RPCs, fast conflict backtracking (`XLen`/`XTerm`/`XIndex`), and strict Figure 8 commit rules (§5.4.2).
 - **Pre-Vote & Check-Quorum (Dissertation §9.6):** Prevents isolated/asymmetrically partitioned followers from inflating terms and automatically steps down isolated leaders so clients fail fast without waiting for partition heal.
 - **Zero-Log Linearizable Reads — ReadIndex (Dissertation §6.4):** Confirms quorum leadership via tagged `heartbeat_ctx` rounds without appending or `fsync`ing log entries (with optional log-based fallback via `use_read_index=False`).
 - **Log Compaction & Snapshotting (§7 / Figure 13):** Offset-indexed log with sentinel `log[0]`, atomic on-disk WAL compaction (`snapshot.dat` + `raft.wal` rewrite via `os.replace` + `fsync`), chunked `InstallSnapshot` RPC, automatic threshold compaction (`snapshot_threshold_entries`), and on-demand `compact_log()`.
@@ -27,6 +27,7 @@ src/
         ├── codec.py         # Stdlib JSON/base64 wire codec
         └── tcp.py           # Length-prefixed AsyncioTcpTransport (bounded drop-on-full queues)
 examples/
+├── benchmark.py             # Load & latency benchmark (memory / WAL / fsync, --compare pipelining)
 ├── demo_cli.py              # Interactive local Raft + KV cluster REPL (failover, snapshots, membership)
 └── kv_app/                  # Sample linearizable replicated KV store (not bundled in wheel)
     ├── commands.py          # Strict command/result codecs & validation
@@ -90,6 +91,15 @@ raft(n2)> snapshot
 raft(n2)> add-node n4
 raft(n2)> remove-node n4
 raft(n2)> quit
+```
+
+### Load & Latency Benchmark
+Measure write and ReadIndex read throughput (ops/sec) and p50/p95/p99 latency, or compare baseline (`pipeline=False, max_batch=1`) vs pipelined+batched side-by-side:
+
+```bash
+.venv/bin/python examples/benchmark.py --compare
+.venv/bin/python examples/benchmark.py --compare --storage wal-fsync --ops 200 --concurrency 1,16,64
+.venv/bin/python examples/benchmark.py --storage wal-nofsync --ops 400 --concurrency 1,16,64
 ```
 
 ### Minimal Usage Example (3-Node Local KV Cluster)

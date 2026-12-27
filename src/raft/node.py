@@ -30,6 +30,7 @@ from raft.core import (
     ApplyEntriesEffect,
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
+    ClientProposalBatchEvent,
     ClientProposalEvent,
     ConfigChangeCommittedEffect,
     ConfigChangeEvent,
@@ -331,11 +332,18 @@ class RaftNode(RaftNodeProtocol):
         return self._core.snapshot
 
     async def _actor_loop(self) -> None:
-        """Main loop: pull one item from the inbox, step RaftCore, and execute its effects."""
+        """Main loop: pull items from the inbox, step RaftCore, and execute its effects."""
         assert self._core is not None
         assert self._loop is not None
+        # Holds a non-proposal item peeked while coalescing a proposal batch so strict queue
+        # order is preserved without putting items back into asyncio.Queue.
+        pending_next: RaftEvent | asyncio.Future[Snapshot | None] | None = None
         while True:
-            item = await self._inbox.get()
+            if pending_next is not None:
+                item: RaftEvent | asyncio.Future[Snapshot | None] | None = pending_next
+                pending_next = None
+            else:
+                item = await self._inbox.get()
             if item is None:
                 break
             if isinstance(item, asyncio.Future):
@@ -349,6 +357,30 @@ class RaftNode(RaftNodeProtocol):
                     if not item.done():
                         item.set_result(snap)
                 continue
+
+            # Opportunistic group-commit batching: if more client writes are already sitting in
+            # the inbox right behind this one, pack them into a single ClientProposalBatchEvent
+            # so they share one WAL fsync and one AppendEntries RPC (zero extra delay when idle).
+            if isinstance(item, ClientProposalEvent) and self._config.max_batch_size > 1:
+                batch: list[tuple[int, bytes]] = [(item.proposal_id, item.command)]
+                while len(batch) < self._config.max_batch_size:
+                    try:
+                        nxt = self._inbox.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if isinstance(nxt, ClientProposalEvent):
+                        batch.append((nxt.proposal_id, nxt.command))
+                    else:
+                        # Stop batching at the first non-proposal item (RPC, timer, or stop)
+                        # and process it on the very next loop turn in exact arrival order.
+                        pending_next = nxt
+                        break
+                if len(batch) > 1:
+                    item = ClientProposalBatchEvent(
+                        now_ms=item.now_ms,
+                        proposals=tuple(batch),
+                    )
+
             effects = self._core.step(item)
             # Run effects in the exact order RaftCore returned them: disk writes always come
             # before network sends, and applying entries comes before waking up waiting clients.

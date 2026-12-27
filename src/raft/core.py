@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import random
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -68,6 +69,9 @@ class RaftConfig:
     snapshot_threshold_entries: int | None = None
     use_read_index: bool = True
     check_quorum: bool = True
+    pipeline: bool = True
+    max_inflight_msgs: int = 64
+    max_batch_size: int = 64
 
     def __post_init__(self) -> None:
         if self.heartbeat_interval_ms <= 0:
@@ -78,6 +82,10 @@ class RaftConfig:
             raise ValueError("election_timeout_max_ms must be >= election_timeout_min_ms")
         if self.snapshot_threshold_entries is not None and self.snapshot_threshold_entries <= 0:
             raise ValueError("snapshot_threshold_entries must be > 0")
+        if self.max_inflight_msgs <= 0:
+            raise ValueError("max_inflight_msgs must be > 0")
+        if self.max_batch_size <= 0:
+            raise ValueError("max_batch_size must be > 0")
 
 
 # --- Input Events ---
@@ -125,6 +133,14 @@ class ClientProposalEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class ClientProposalBatchEvent:
+    """Batch of client commands persisted and replicated together (group commit)."""
+
+    now_ms: int
+    proposals: tuple[tuple[int, bytes], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ReadBarrierEvent:
     """Linearizable read barrier request (Dissertation §6.4 ReadIndex or NOOP fallback)."""
 
@@ -157,6 +173,7 @@ RaftEvent = (
     | HeartbeatTimeoutEvent
     | RpcReceivedEvent
     | ClientProposalEvent
+    | ClientProposalBatchEvent
     | ReadBarrierEvent
     | TakeSnapshotEvent
     | ConfigChangeEvent
@@ -403,6 +420,17 @@ class RaftCore:
         # Leader-only progress maps (Figure 2), reset fresh every time a node becomes leader.
         self._next_index: dict[NodeId, LogIndex] = {}
         self._match_index: dict[NodeId, LogIndex] = {}
+        # Pipelining state (leader-only):
+        #   - _peer_probing[peer]: True until a peer confirms it matches our log (or after a
+        #     mismatch/snapshot). While probing, we wait for a reply before moving next_index.
+        #     Once False ("replicate mode"), we optimistically advance next_index after each
+        #     send so back-to-back writes don't resend already-sent entries over the network.
+        #   - _inflight[peer]: last log index of each unacknowledged pipelined AppendEntries
+        #     message, capped at config.max_inflight_msgs to prevent flooding a slow peer.
+        #   - _peer_commit_sent[peer]: highest leader_commit value sent to this peer so far.
+        self._peer_probing: dict[NodeId, bool] = {}
+        self._inflight: dict[NodeId, deque[LogIndex]] = {}
+        self._peer_commit_sent: dict[NodeId, LogIndex] = {}
         self._votes_granted: set[NodeId] = set()
         self._pre_votes_granted: set[NodeId] = set()
 
@@ -557,12 +585,14 @@ class RaftCore:
                         self._become_follower(self._current_term, leader_id=None, effects=effects)
                         self._arm_election_timer(effects)
                     else:
-                        self._send_append_entries_to_all(effects)
+                        self._send_append_entries_to_all(effects, force_heartbeat=True)
                         self._arm_heartbeat_timer(effects)
             case RpcReceivedEvent():
                 self._handle_rpc(event.now_ms, event.sender, event.message, effects)
             case ClientProposalEvent():
                 self._handle_client_proposal(event, effects)
+            case ClientProposalBatchEvent():
+                self._handle_client_proposal_batch(event, effects)
             case ReadBarrierEvent():
                 self._handle_read_barrier(event, effects)
             case TakeSnapshotEvent():
@@ -642,10 +672,16 @@ class RaftCore:
                 if peer not in self._next_index:
                     self._next_index[peer] = next_idx
                     self._match_index[peer] = 0
+                    self._peer_probing[peer] = True
+                    self._inflight[peer] = deque()
+                    self._peer_commit_sent[peer] = 0
             for obsolete in list(self._next_index):
                 if obsolete not in self._peers:
                     del self._next_index[obsolete]
                     self._match_index.pop(obsolete, None)
+                    self._peer_probing.pop(obsolete, None)
+                    self._inflight.pop(obsolete, None)
+                    self._peer_commit_sent.pop(obsolete, None)
 
     def _is_log_up_to_date(self, last_log_index: LogIndex, last_log_term: Term) -> bool:
         """Raft §5.4.1: a candidate's log is at least as up-to-date if its last term is higher,
@@ -775,6 +811,9 @@ class RaftCore:
                     )
                 self._read_index_pending.clear()
             self._peer_last_ack_ms.clear()
+            self._peer_probing.clear()
+            self._inflight.clear()
+            self._peer_commit_sent.clear()
             if self._pending_config_changes:
                 for _, change_id, _ in self._pending_config_changes.values():
                     effects.append(
@@ -862,9 +901,13 @@ class RaftCore:
 
         # Figure 2: assume peers are caught up (nextIndex = last_log_index + 1) and backtrack
         # if they disagree; matchIndex starts at 0 until each peer confirms what it has.
+        # Every peer starts in probe mode until its first successful reply confirms a match.
         next_idx = self._last_log_index() + 1
         self._next_index = dict.fromkeys(self._peers, next_idx)
         self._match_index = dict.fromkeys(self._peers, 0)
+        self._peer_probing = dict.fromkeys(self._peers, True)
+        self._inflight = {peer: deque() for peer in self._peers}
+        self._peer_commit_sent = dict.fromkeys(self._peers, 0)
 
         # Raft §8: append an empty NOOP entry from our new term right after winning.
         # Because Raft forbids committing entries from *older* terms directly (Figure 8),
@@ -905,12 +948,17 @@ class RaftCore:
         effects: list[RaftEffect],
         *,
         heartbeat_ctx: int | None = None,
+        force_heartbeat: bool = False,
     ) -> None:
         """Send log entries to a peer (or send our snapshot if that peer fell too far behind)."""
         next_idx = self._next_index[peer]
         if next_idx <= self._snapshot_index():
             # We already deleted the old log entries this peer needs -> send our snapshot (§7).
             assert self._snapshot is not None
+            self._peer_probing[peer] = True
+            inflight = self._inflight.get(peer)
+            if inflight is not None:
+                inflight.clear()
             snap_req = InstallSnapshotRequest(
                 term=self._current_term,
                 leader_id=self._node_id,
@@ -930,6 +978,18 @@ class RaftCore:
         prev_idx = next_idx - 1
         prev_term = self._term_at(prev_idx)
         entries = self._entries_from(next_idx)
+
+        can_pipeline = self._config.pipeline and not self._peer_probing.get(peer, True)
+        if can_pipeline and entries:
+            inflight = self._inflight.setdefault(peer, deque())
+            if len(inflight) >= self._config.max_inflight_msgs:
+                # Pipeline window is full for this peer. Skip sending more entries until an ack
+                # frees a slot, unless a heartbeat/ReadIndex specifically needs an empty ping
+                # (which also detects if earlier in-flight packets were dropped on the network).
+                if not force_heartbeat:
+                    return
+                entries = ()
+
         req = AppendEntriesRequest(
             term=self._current_term,
             leader_id=self._node_id,
@@ -939,16 +999,46 @@ class RaftCore:
             leader_commit=self._commit_index,
             heartbeat_ctx=ctx,
         )
+        self._peer_commit_sent[peer] = self._commit_index
         effects.append(SendRpcEffect(peer_id=peer, message=req))
+
+        # Optimistic pipelining: advance next_index right after sending so the next proposal
+        # sends only the newly appended entry instead of resending everything still in flight.
+        if can_pipeline and entries:
+            last_sent = entries[-1].index
+            self._next_index[peer] = last_sent + 1
+            self._inflight.setdefault(peer, deque()).append(last_sent)
 
     def _send_append_entries_to_all(
         self,
         effects: list[RaftEffect],
         *,
         heartbeat_ctx: int | None = None,
+        force_heartbeat: bool = False,
     ) -> None:
         for peer in self._peers:
-            self._send_append_entries(peer, effects, heartbeat_ctx=heartbeat_ctx)
+            self._send_append_entries(
+                peer,
+                effects,
+                heartbeat_ctx=heartbeat_ctx,
+                force_heartbeat=force_heartbeat,
+            )
+
+    def _notify_commit_to_peers(self, effects: list[RaftEffect]) -> set[NodeId]:
+        """Broadcast an updated commit_index without spamming peers busy with pipelined writes.
+
+        Peers that are idle (no in-flight writes) or have unsent entries get an AppendEntries
+        immediately. Peers with unacked pipelined writes already in flight will receive the
+        updated leader_commit on the next write or as soon as their in-flight queue drains.
+        """
+        notified: set[NodeId] = set()
+        for peer in self._peers:
+            has_inflight = bool(self._inflight.get(peer))
+            has_unsent = self._next_index[peer] <= self._last_log_index()
+            if not self._config.pipeline or not has_inflight or has_unsent:
+                self._send_append_entries(peer, effects)
+                notified.add(peer)
+        return notified
 
     def _maybe_advance_commit_index(self, effects: list[RaftEffect]) -> bool:
         """Advance commit_index once a majority holds an entry from our current term (§5.4.2).
@@ -1010,7 +1100,8 @@ class RaftCore:
         self._read_index_round_seq += 1
         round_id = self._read_index_round_seq
         self._read_index_pending[barrier_id] = (read_index, round_id, acks)
-        self._send_append_entries_to_all(effects, heartbeat_ctx=round_id)
+        # Always send the ReadIndex heartbeat even if a peer's write pipeline window is full.
+        self._send_append_entries_to_all(effects, heartbeat_ctx=round_id, force_heartbeat=True)
 
     def _record_read_index_ack(
         self,
@@ -1157,25 +1248,49 @@ class RaftCore:
         event: ClientProposalEvent,
         effects: list[RaftEffect],
     ) -> None:
+        self._handle_client_proposal_batch(
+            ClientProposalBatchEvent(
+                now_ms=event.now_ms,
+                proposals=((event.proposal_id, event.command),),
+            ),
+            effects,
+        )
+
+    def _handle_client_proposal_batch(
+        self,
+        event: ClientProposalBatchEvent,
+        effects: list[RaftEffect],
+    ) -> None:
+        """Append, persist, and replicate a batch of client proposals in one disk flush & RPC."""
+        if not event.proposals:
+            return
         if self._role is not Role.LEADER:
-            effects.append(
-                RejectProposalEffect(
-                    proposal_id=event.proposal_id,
-                    reason="not_leader",
-                    leader_id=self._leader_id,
+            for proposal_id, _ in event.proposals:
+                effects.append(
+                    RejectProposalEffect(
+                        proposal_id=proposal_id,
+                        reason="not_leader",
+                        leader_id=self._leader_id,
+                    )
                 )
-            )
             return
 
-        entry = LogEntry(
-            index=self._last_log_index() + 1,
-            term=self._current_term,
-            kind=EntryKind.COMMAND,
-            command=event.command,
-        )
-        self._log.append(entry)
-        self._pending_proposals[entry.index] = (entry.term, event.proposal_id)
-        effects.insert(0, PersistEffect(entries=(entry,)))
+        new_entries: list[LogEntry] = []
+        next_idx = self._last_log_index() + 1
+        for proposal_id, command in event.proposals:
+            entry = LogEntry(
+                index=next_idx,
+                term=self._current_term,
+                kind=EntryKind.COMMAND,
+                command=command,
+            )
+            self._log.append(entry)
+            self._pending_proposals[entry.index] = (entry.term, proposal_id)
+            new_entries.append(entry)
+            next_idx += 1
+
+        # One atomic PersistEffect for the entire batch -> one WAL write + one fsync.
+        effects.insert(0, PersistEffect(entries=tuple(new_entries)))
 
         if self._quorum() == 1:
             self._maybe_advance_commit_index(effects)
@@ -1609,6 +1724,14 @@ class RaftCore:
         self._peer_last_ack_ms[sender] = now_ms
 
         if resp.success:
+            # Peer confirmed it matches our log -> safe to enable pipelining for future writes.
+            self._peer_probing[sender] = False
+            inflight = self._inflight.get(sender)
+            if inflight:
+                while inflight and inflight[0] <= resp.match_index:
+                    inflight.popleft()
+
+            notified: set[NodeId] = set()
             # Only move match_index forward so an out-of-order older reply never pulls it back.
             if resp.match_index > self._match_index[sender]:
                 self._match_index[sender] = min(resp.match_index, self._last_log_index())
@@ -1617,11 +1740,24 @@ class RaftCore:
                     self._match_index[sender] + 1,
                 )
                 if self._maybe_advance_commit_index(effects):
-                    self._send_append_entries_to_all(effects)
+                    notified = self._notify_commit_to_peers(effects)
                     # Dissertation §4.2.2: step down once our own removal has committed.
                     if self._role is Role.LEADER and self._node_id not in self._voters:
                         self._become_follower(self._current_term, leader_id=None, effects=effects)
                         return
+
+            # If this peer still has unsent entries waiting (e.g. its in-flight window just
+            # opened up or it just exited probe mode), or its pipeline just drained while
+            # commit_index moved ahead of what we last sent it, send the follow-up right away.
+            if sender not in notified and (
+                self._next_index[sender] <= self._last_log_index()
+                or (
+                    not self._inflight.get(sender)
+                    and self._peer_commit_sent.get(sender, 0) < self._commit_index
+                )
+            ):
+                self._send_append_entries(sender, effects)
+
             self._record_read_index_ack(sender, resp.heartbeat_ctx, effects)
             return
 
@@ -1648,6 +1784,11 @@ class RaftCore:
         # Never step back past entries the follower already confirmed (match_index + 1).
         new_next = max(self._match_index[sender] + 1, min(new_next, self._last_log_index() + 1))
         if new_next < self._next_index[sender]:
+            # Switch back to probe mode and clear stale in-flight tracking while backtracking.
+            self._peer_probing[sender] = True
+            inflight = self._inflight.get(sender)
+            if inflight is not None:
+                inflight.clear()
             self._next_index[sender] = new_next
             self._send_append_entries(sender, effects)
 
@@ -1797,6 +1938,10 @@ class RaftCore:
         self._peer_last_ack_ms[sender] = now_ms
 
         if resp.last_included_index > self._match_index[sender]:
+            self._peer_probing[sender] = False
+            inflight = self._inflight.get(sender)
+            if inflight is not None:
+                inflight.clear()
             self._match_index[sender] = min(resp.last_included_index, self._last_log_index())
             self._next_index[sender] = max(
                 self._next_index[sender],
