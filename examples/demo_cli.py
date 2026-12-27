@@ -1,0 +1,651 @@
+"""Interactive CLI demo for a live local Raft + Key-Value Store cluster.
+
+Run directly from the repository root (no extra dependencies required):
+
+    .venv/bin/python examples/demo_cli.py
+    .venv/bin/python examples/demo_cli.py --nodes 5 --snapshot-threshold 20
+
+The demo runs real ``RaftNode`` instances over localhost TCP (``AsyncioTcpTransport``) with
+crash-safe disk logs (``FileWalStorage``). User input is read on a background thread via
+``asyncio.to_thread`` so Raft heartbeats, elections, and replication keep running smoothly
+while waiting at the prompt.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import contextlib
+import json
+import shlex
+import shutil
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+# Allow running directly via `python examples/demo_cli.py` without setting PYTHONPATH.
+_EXAMPLES_DIR = str(Path(__file__).resolve().parent)
+if _EXAMPLES_DIR not in sys.path:
+    sys.path.insert(0, _EXAMPLES_DIR)
+
+from kv_app import ClusterUnavailableError, KVClient, KVNode, KVStateMachine  # noqa: E402
+from raft import (  # noqa: E402
+    AsyncioTcpTransport,
+    FileWalStorage,
+    NodeId,
+    RaftConfig,
+    RaftError,
+    RaftNode,
+    Role,
+)
+
+
+@dataclass
+class _NodeSlot:
+    """Live runtime handles (or stopped placeholder) for a single cluster node."""
+
+    node_id: NodeId
+    data_dir: Path
+    running: bool
+    raft: RaftNode | None = None
+    kv: KVNode | None = None
+    sm: KVStateMachine | None = None
+    transport: AsyncioTcpTransport | None = None
+    storage: FileWalStorage | None = None
+    port: int | None = None
+
+
+class DemoCluster:
+    """Manages a live local Raft + KV cluster with fault injection and membership controls."""
+
+    def __init__(
+        self,
+        *,
+        num_nodes: int = 3,
+        data_dir: Path | None = None,
+        config: RaftConfig | None = None,
+        request_timeout: float = 2.0,
+    ) -> None:
+        if num_nodes < 1:
+            raise ValueError("num_nodes must be >= 1")
+        self._num_nodes = num_nodes
+        self._owns_dir = data_dir is None
+        self.data_dir = (
+            Path(tempfile.mkdtemp(prefix="pyraft-demo-")) if data_dir is None else Path(data_dir)
+        )
+        # Slightly relaxed default timers keep CPU usage negligible while waiting at the prompt
+        # while still completing leader failovers in under a second.
+        self.config = (
+            config
+            if config is not None
+            else RaftConfig(
+                heartbeat_interval_ms=80,
+                election_timeout_min_ms=250,
+                election_timeout_max_ms=500,
+            )
+        )
+        self._request_timeout = request_timeout
+        self._slots: dict[NodeId, _NodeSlot] = {}
+        self._client: KVClient | None = None
+        self._started = False
+
+    @property
+    def node_ids(self) -> tuple[NodeId, ...]:
+        return tuple(self._slots.keys())
+
+    async def start(self) -> None:
+        """Start all initial cluster nodes and wait briefly for an initial leader."""
+        if self._started:
+            return
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        initial_ids = [f"n{i}" for i in range(1, self._num_nodes + 1)]
+
+        # 1. Start TCP transports first so every node gets an OS-assigned localhost port.
+        for nid in initial_ids:
+            node_dir = self.data_dir / nid
+            node_dir.mkdir(parents=True, exist_ok=True)
+            transport = AsyncioTcpTransport(nid, "127.0.0.1", 0, {})
+            await transport.start()
+            self._slots[nid] = _NodeSlot(
+                node_id=nid,
+                data_dir=node_dir,
+                running=False,
+                transport=transport,
+                port=transport.bound_port,
+            )
+
+        # 2. Wire every node's transport with the addresses of all peers.
+        self._sync_all_peer_addrs()
+
+        # 3. Boot RaftNode + KVNode on every slot.
+        for nid in initial_ids:
+            peers = [p for p in initial_ids if p != nid]
+            await self._boot_slot(self._slots[nid], peers=peers, join=False)
+
+        self._started = True
+        self._rebuild_client()
+        await self.wait_for_leader(timeout=5.0)
+
+    async def stop(self) -> None:
+        """Cleanly stop all running nodes, transports, and WAL files."""
+        for slot in list(self._slots.values()):
+            await self._teardown_slot(slot)
+        self._client = None
+        self._started = False
+        if self._owns_dir and self.data_dir.exists():
+            shutil.rmtree(self.data_dir, ignore_errors=True)
+
+    async def _boot_slot(
+        self,
+        slot: _NodeSlot,
+        *,
+        peers: list[NodeId],
+        join: bool,
+    ) -> None:
+        assert slot.transport is not None
+        storage = FileWalStorage(slot.data_dir)
+        sm = KVStateMachine()
+        raft = RaftNode(
+            node_id=slot.node_id,
+            peers=peers,
+            state_machine=sm,
+            storage=storage,
+            transport=slot.transport,
+            config=self.config,
+            join=join,
+        )
+        await raft.start()
+        slot.storage = storage
+        slot.sm = sm
+        slot.raft = raft
+        slot.kv = KVNode(slot.node_id, raft, sm)
+        slot.running = True
+
+    async def _teardown_slot(self, slot: _NodeSlot) -> None:
+        slot.running = False
+        if slot.raft is not None:
+            await slot.raft.stop()
+            slot.raft = None
+        if slot.transport is not None:
+            await slot.transport.stop()
+            slot.transport = None
+        if slot.storage is not None:
+            await slot.storage.close()
+            slot.storage = None
+        slot.kv = None
+        slot.sm = None
+        slot.port = None
+
+    def _sync_all_peer_addrs(self) -> None:
+        """Broadcast every running node's TCP address to all other running transports."""
+        for nid, slot in self._slots.items():
+            if slot.transport is None:
+                continue
+            for peer_id, peer_slot in self._slots.items():
+                if peer_id != nid and peer_slot.port is not None:
+                    slot.transport.update_peer_addr(peer_id, ("127.0.0.1", peer_slot.port))
+
+    def _rebuild_client(self) -> None:
+        live_kv = {
+            nid: slot.kv
+            for nid, slot in self._slots.items()
+            if slot.running and slot.kv is not None
+        }
+        if not live_kv:
+            self._client = None
+            return
+        self._client = KVClient(
+            live_kv,
+            max_retries=25,
+            retry_delay=0.05,
+            request_timeout=self._request_timeout,
+        )
+
+    def _require_client(self) -> KVClient:
+        if self._client is None:
+            raise ClusterUnavailableError("No running nodes in cluster")
+        return self._client
+
+    def find_leader_id(self) -> NodeId | None:
+        """Return the running leader with the highest term, if any."""
+        best_id: NodeId | None = None
+        best_term = -1
+        for nid, slot in self._slots.items():
+            if not slot.running or slot.raft is None:
+                continue
+            st = slot.raft.status()
+            if st.role is Role.LEADER and st.current_term > best_term:
+                best_id = nid
+                best_term = st.current_term
+        return best_id
+
+    async def wait_for_leader(self, timeout: float = 5.0) -> NodeId | None:
+        """Poll until a running leader is elected or ``timeout`` seconds elapse."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            leader_id = self.find_leader_id()
+            if leader_id is not None:
+                return leader_id
+            await asyncio.sleep(0.02)
+        return None
+
+    def _current_voters(self) -> tuple[NodeId, ...]:
+        leader_id = self.find_leader_id()
+        if leader_id is not None:
+            leader_raft = self._slots[leader_id].raft
+            if leader_raft is not None:
+                return leader_raft.status().voters
+        for slot in self._slots.values():
+            if slot.running and slot.raft is not None:
+                return slot.raft.status().voters
+        return tuple(self._slots.keys())
+
+    async def kill_node(self, node_id: NodeId) -> str:
+        """Stop a single node (keeping its WAL and snapshot files on disk)."""
+        slot = self._slots.get(node_id)
+        if slot is None:
+            raise ValueError(f"Unknown node {node_id!r}")
+        if not slot.running:
+            return f"Node {node_id} is already stopped."
+        await self._teardown_slot(slot)
+        self._rebuild_client()
+        return f"Killed {node_id} (data preserved in {slot.data_dir})."
+
+    async def restart_node(self, node_id: NodeId) -> str:
+        """Restart a stopped node from its saved WAL + snapshot directory."""
+        slot = self._slots.get(node_id)
+        if slot is None:
+            raise ValueError(f"Unknown node {node_id!r}")
+        if slot.running:
+            return f"Node {node_id} is already running."
+
+        transport = AsyncioTcpTransport(node_id, "127.0.0.1", 0, {})
+        await transport.start()
+        slot.transport = transport
+        slot.port = transport.bound_port
+        self._sync_all_peer_addrs()
+
+        voters = self._current_voters()
+        peers = [p for p in voters if p != node_id]
+        await self._boot_slot(slot, peers=peers, join=(node_id not in voters))
+        self._rebuild_client()
+        return f"Restarted {node_id} on 127.0.0.1:{slot.port}."
+
+    async def add_node(self, node_id: NodeId) -> str:
+        """Spin up a new joining node and add it as a voting member via the leader."""
+        if not node_id or any(ch.isspace() for ch in node_id):
+            raise ValueError("Node ID must be a non-empty word without whitespace")
+        if node_id in self._slots:
+            raise ValueError(
+                f"Node {node_id!r} already exists (use 'restart {node_id}' if stopped)"
+            )
+
+        leader_id = await self.wait_for_leader(timeout=2.0)
+        if leader_id is None:
+            raise ClusterUnavailableError("No leader available to add a server")
+        leader_raft = self._slots[leader_id].raft
+        assert leader_raft is not None
+
+        current_voters = list(leader_raft.status().voters)
+        node_dir = self.data_dir / node_id
+        node_dir.mkdir(parents=True, exist_ok=True)
+        transport = AsyncioTcpTransport(node_id, "127.0.0.1", 0, {})
+        await transport.start()
+        slot = _NodeSlot(
+            node_id=node_id,
+            data_dir=node_dir,
+            running=False,
+            transport=transport,
+            port=transport.bound_port,
+        )
+        self._slots[node_id] = slot
+        self._sync_all_peer_addrs()
+        await self._boot_slot(slot, peers=current_voters, join=True)
+
+        try:
+            new_voters = await leader_raft.add_server(node_id, timeout=self._request_timeout)
+        except Exception:
+            await self._teardown_slot(slot)
+            del self._slots[node_id]
+            raise
+
+        self._rebuild_client()
+        return f"Added {node_id} on 127.0.0.1:{slot.port}. Active voters: {', '.join(new_voters)}"
+
+    async def remove_node(self, node_id: NodeId) -> str:
+        """Remove a voting member via the leader (supports leader self-removal too)."""
+        if node_id not in self._slots:
+            raise ValueError(f"Unknown node {node_id!r}")
+        leader_id = await self.wait_for_leader(timeout=2.0)
+        if leader_id is None:
+            raise ClusterUnavailableError("No leader available to remove a server")
+        leader_raft = self._slots[leader_id].raft
+        assert leader_raft is not None
+
+        new_voters = await leader_raft.remove_server(node_id, timeout=self._request_timeout)
+        note = " (leader stepped down after self-removal)" if node_id == leader_id else ""
+        return f"Removed {node_id}{note}. Active voters: {', '.join(new_voters)}"
+
+    async def snapshot_nodes(self, target: NodeId | None = None) -> str:
+        """Trigger manual log compaction on one node or on all running nodes."""
+        if target is not None:
+            slot = self._slots.get(target)
+            if slot is None:
+                raise ValueError(f"Unknown node {target!r}")
+            if not slot.running or slot.raft is None:
+                raise ValueError(f"Node {target!r} is stopped")
+            targets = [slot]
+        else:
+            targets = [s for s in self._slots.values() if s.running and s.raft is not None]
+            if not targets:
+                return "No running nodes to snapshot."
+
+        lines: list[str] = []
+        for slot in targets:
+            assert slot.raft is not None
+            wal_path = slot.data_dir / "raft.wal"
+            before = wal_path.stat().st_size if wal_path.exists() else 0
+            snap = await slot.raft.compact_log()
+            after = wal_path.stat().st_size if wal_path.exists() else 0
+            if snap is None:
+                lines.append(f"{slot.node_id}: nothing new to compact (WAL {after} B)")
+            else:
+                lines.append(
+                    f"{slot.node_id}: compacted up to index={snap.last_included_index} "
+                    f"(term={snap.last_included_term}), WAL {before} B -> {after} B"
+                )
+        return "\n".join(lines)
+
+    def local_keys(self, target: NodeId | None = None) -> tuple[NodeId, dict[str, tuple[str, int]]]:
+        """Inspect local KVStateMachine contents of a node (defaults to current leader)."""
+        node_id = target if target is not None else self.find_leader_id()
+        if node_id is None:
+            raise ClusterUnavailableError("No leader elected (specify a node_id to inspect)")
+        slot = self._slots.get(node_id)
+        if slot is None:
+            raise ValueError(f"Unknown node {node_id!r}")
+        if not slot.running or slot.sm is None:
+            raise ValueError(f"Node {node_id!r} is stopped")
+
+        snap_obj = json.loads(slot.sm.snapshot().decode("utf-8"))
+        store = snap_obj["store"]
+        decoded: dict[str, tuple[str, int]] = {}
+        for k in sorted(store):
+            raw_bytes = base64.b64decode(store[k]["value"].encode("ascii"))
+            decoded[k] = (raw_bytes.decode("utf-8", errors="replace"), int(store[k]["version"]))
+        return node_id, decoded
+
+    def format_status(self) -> str:
+        """Render a tabular summary of every cluster node's Raft state and WAL size."""
+        header = (
+            f"{'NODE':<6} {'STATE':<7} {'ROLE':<9} {'TERM':>4} {'LEADER':<6} "
+            f"{'COMMIT':>6} {'APPLIED':>7} {'LOG':>5} {'SNAP':>5} {'WAL_B':>7}  VOTERS"
+        )
+        sep = "-" * len(header)
+        rows = [header, sep]
+        for nid, slot in self._slots.items():
+            wal_path = slot.data_dir / "raft.wal"
+            wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+            if not slot.running or slot.raft is None:
+                rows.append(
+                    f"{nid:<6} {'STOPPED':<7} {'-':<9} {'-':>4} {'-':<6} "
+                    f"{'-':>6} {'-':>7} {'-':>5} {'-':>5} {wal_bytes:>7}  -"
+                )
+                continue
+            st = slot.raft.status()
+            leader_str = st.leader_id if st.leader_id is not None else "-"
+            voters_str = ",".join(st.voters)
+            rows.append(
+                f"{nid:<6} {'UP':<7} {st.role.value:<9} {st.current_term:>4} {leader_str:<6} "
+                f"{st.commit_index:>6} {st.last_applied:>7} {st.last_log_index:>5} "
+                f"{st.snapshot_index:>5} {wal_bytes:>7}  {voters_str}"
+            )
+        return "\n".join(rows)
+
+
+HELP_TEXT = """Available commands:
+  KV operations (replicated through Raft):
+    put <key> <value>                 Write a key (quote values with spaces)
+    get <key>                         Linearizable read via ReadIndex
+    delete <key>                      Delete a key (alias: del)
+    cas <key> <ver|none> <new_val>    Compare-and-swap if version matches
+    keys [node_id]                    Show local KV entries on leader (or node_id)
+
+  Cluster inspection:
+    status                            Show node roles, terms, log/snap indices, WAL size (alias: st)
+    leader                            Show the current leader and term
+    wait-leader [seconds]             Wait until a leader is elected (default: 5s)
+
+  Fault injection & operations:
+    kill <node_id>                    Stop a node, keeping its disk WAL/snapshot (alias: stop)
+    kill-leader                       Stop the current leader to trigger an election
+    restart <node_id>                 Restart a stopped node from disk (alias: start)
+    snapshot [node_id]                Compact log on one node or all running nodes (alias: compact)
+    add-node <node_id>                Join a new voting server into the cluster
+    remove-node <node_id>             Remove a voting server from the cluster
+
+  Shell:
+    help                              Show this message (alias: ?)
+    quit                              Shut down cluster and exit (alias: exit)"""
+
+
+class DemoShell:
+    """Command parser and dispatcher for interactive or scripted control of DemoCluster."""
+
+    def __init__(self, cluster: DemoCluster) -> None:
+        self.cluster = cluster
+        self.should_exit = False
+
+    async def execute(self, line: str) -> str:
+        """Execute one command line and return human-readable output (never raises)."""
+        stripped = line.strip()
+        if not stripped:
+            return ""
+        try:
+            parts = shlex.split(stripped)
+        except ValueError as exc:
+            return f"Parse error: {exc}"
+
+        cmd = parts[0].lower()
+        args = parts[1:]
+
+        try:
+            return await self._dispatch(cmd, args)
+        except (RaftError, ClusterUnavailableError, ValueError) as exc:
+            return f"Error: {exc}"
+
+    async def _dispatch(self, cmd: str, args: list[str]) -> str:
+        if cmd in ("help", "?"):
+            return HELP_TEXT
+        if cmd in ("quit", "exit"):
+            self.should_exit = True
+            return "Shutting down cluster..."
+        if cmd in ("status", "st"):
+            return self.cluster.format_status()
+        if cmd == "leader":
+            leader_id = self.cluster.find_leader_id()
+            if leader_id is None:
+                return "No leader currently elected."
+            st = self.cluster._slots[leader_id].raft
+            assert st is not None
+            return f"Leader: {leader_id} (term {st.status().current_term})"
+        if cmd == "wait-leader":
+            timeout = float(args[0]) if args else 5.0
+            leader_id = await self.cluster.wait_for_leader(timeout=timeout)
+            if leader_id is None:
+                return f"No leader elected within {timeout:.1f}s."
+            raft = self.cluster._slots[leader_id].raft
+            assert raft is not None
+            return f"Leader ready: {leader_id} (term {raft.status().current_term})"
+        if cmd == "put":
+            if len(args) != 2:
+                return "Usage: put <key> <value>"
+            key, val = args
+            res = await self.cluster._require_client().put(key, val.encode("utf-8"))
+            prev_txt = ""
+            if res.previous is not None:
+                prev_val = res.previous.value.decode("utf-8", "replace")
+                prev_txt = f" (replaced v{res.previous.version}={prev_val!r})"
+            return f"OK: {key} = {val!r} (version {res.version}){prev_txt}"
+        if cmd == "get":
+            if len(args) != 1:
+                return "Usage: get <key>"
+            val_obj = await self.cluster._require_client().get(args[0])
+            if val_obj is None:
+                return f"{args[0]}: (not found)"
+            decoded = val_obj.value.decode("utf-8", "replace")
+            return f"{args[0]} = {decoded!r} (version {val_obj.version})"
+        if cmd in ("delete", "del"):
+            if len(args) != 1:
+                return "Usage: delete <key>"
+            del_res = await self.cluster._require_client().delete(args[0])
+            if not del_res.existed:
+                return f"{args[0]}: did not exist"
+            assert del_res.previous is not None
+            old = del_res.previous.value.decode("utf-8", "replace")
+            return f"Deleted {args[0]} (was v{del_res.previous.version}={old!r})"
+        if cmd == "cas":
+            if len(args) != 3:
+                return "Usage: cas <key> <expected_version|none> <new_value>"
+            key, raw_ver, new_val = args
+            expected_ver = None if raw_ver.lower() == "none" else int(raw_ver)
+            cas_res = await self.cluster._require_client().cas(
+                key, expected_ver, new_val.encode("utf-8")
+            )
+            if cas_res.swapped:
+                assert cas_res.current is not None
+                return f"SWAPPED: {key} = {new_val!r} (version {cas_res.current.version})"
+            if cas_res.current is None:
+                return f"CAS FAILED: {key} does not exist (expected version {expected_ver})"
+            cur = cas_res.current.value.decode("utf-8", "replace")
+            return (
+                f"CAS FAILED: {key} is currently v{cas_res.current.version}={cur!r} "
+                f"(expected {expected_ver})"
+            )
+        if cmd == "keys":
+            if len(args) > 1:
+                return "Usage: keys [node_id]"
+            node_id, items = self.cluster.local_keys(args[0] if args else None)
+            if not items:
+                return f"{node_id}: (empty)"
+            lines = [f"{node_id} local KV entries ({len(items)}):"]
+            for k, (v, ver) in items.items():
+                lines.append(f"  {k} = {v!r} (v{ver})")
+            return "\n".join(lines)
+        if cmd in ("kill", "stop"):
+            if len(args) != 1:
+                return "Usage: kill <node_id>"
+            return await self.cluster.kill_node(args[0])
+        if cmd == "kill-leader":
+            leader_id = self.cluster.find_leader_id()
+            if leader_id is None:
+                return "No leader currently elected."
+            return await self.cluster.kill_node(leader_id)
+        if cmd in ("restart", "start"):
+            if len(args) != 1:
+                return "Usage: restart <node_id>"
+            return await self.cluster.restart_node(args[0])
+        if cmd in ("snapshot", "compact"):
+            if len(args) > 1:
+                return "Usage: snapshot [node_id]"
+            return await self.cluster.snapshot_nodes(args[0] if args else None)
+        if cmd == "add-node":
+            if len(args) != 1:
+                return "Usage: add-node <node_id>"
+            return await self.cluster.add_node(args[0])
+        if cmd == "remove-node":
+            if len(args) != 1:
+                return "Usage: remove-node <node_id>"
+            return await self.cluster.remove_node(args[0])
+
+        return f"Unknown command {cmd!r}. Type 'help' to see available commands."
+
+
+async def run_repl(cluster: DemoCluster) -> None:
+    """Run the interactive prompt loop without blocking Raft's asyncio event loop."""
+    shell = DemoShell(cluster)
+    await cluster.start()
+    try:
+        print(f"Started {len(cluster.node_ids)}-node Raft cluster (data dir: {cluster.data_dir})")
+        print(cluster.format_status())
+        print("\nType 'help' for commands, 'quit' to exit.")
+        while not shell.should_exit:
+            leader_id = cluster.find_leader_id()
+            prompt = f"raft({leader_id or 'no-leader'})> "
+            try:
+                line = await asyncio.to_thread(input, prompt)
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            output = await shell.execute(line)
+            if output:
+                print(output)
+    finally:
+        await cluster.stop()
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Interactive CLI demo for a local pyraft-asyncio KV cluster."
+    )
+    parser.add_argument(
+        "--nodes",
+        type=int,
+        default=3,
+        help="Initial number of voting Raft nodes (default: 3).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Directory for WAL/snapshot files (default: temp dir deleted on exit).",
+    )
+    parser.add_argument(
+        "--snapshot-threshold",
+        type=int,
+        default=None,
+        help="Auto-compact log after this many applied entries (default: manual only).",
+    )
+    parser.add_argument(
+        "--heartbeat-ms",
+        type=int,
+        default=80,
+        help="Leader heartbeat interval in ms (default: 80).",
+    )
+    parser.add_argument(
+        "--election-min-ms",
+        type=int,
+        default=250,
+        help="Minimum election timeout in ms (default: 250).",
+    )
+    parser.add_argument(
+        "--election-max-ms",
+        type=int,
+        default=500,
+        help="Maximum election timeout in ms (default: 500).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
+    config = RaftConfig(
+        heartbeat_interval_ms=args.heartbeat_ms,
+        election_timeout_min_ms=args.election_min_ms,
+        election_timeout_max_ms=args.election_max_ms,
+        snapshot_threshold_entries=args.snapshot_threshold,
+    )
+    cluster = DemoCluster(
+        num_nodes=args.nodes,
+        data_dir=args.data_dir,
+        config=config,
+    )
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(run_repl(cluster))
+
+
+if __name__ == "__main__":
+    main()

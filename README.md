@@ -27,6 +27,7 @@ src/
         ├── codec.py         # Stdlib JSON/base64 wire codec
         └── tcp.py           # Length-prefixed AsyncioTcpTransport (bounded drop-on-full queues)
 examples/
+├── demo_cli.py              # Interactive local Raft + KV cluster REPL (failover, snapshots, membership)
 └── kv_app/                  # Sample linearizable replicated KV store (not bundled in wheel)
     ├── commands.py          # Strict command/result codecs & validation
     ├── state_machine.py     # In-memory KVStateMachine + client dedup sessions + snapshots
@@ -65,6 +66,30 @@ uv sync --python 3.12 --group dev
 .venv/bin/mypy src examples tests
 .venv/bin/ruff check src examples tests
 .venv/bin/ruff format --check src examples tests
+```
+
+### Interactive CLI Demo
+Launch a live local 3-node (or 5-node) Raft + KV cluster with real TCP sockets and on-disk WAL files:
+
+```bash
+.venv/bin/python examples/demo_cli.py
+# Optional flags:
+.venv/bin/python examples/demo_cli.py --nodes 5 --snapshot-threshold 20
+```
+
+Example session:
+```text
+raft(n1)> status
+raft(n1)> put greeting "hello raft"
+raft(n1)> cas greeting 1 "hello consensus"
+raft(n1)> kill-leader
+raft(no-leader)> wait-leader
+raft(n2)> get greeting
+raft(n2)> restart n1
+raft(n2)> snapshot
+raft(n2)> add-node n4
+raft(n2)> remove-node n4
+raft(n2)> quit
 ```
 
 ### Minimal Usage Example (3-Node Local KV Cluster)
