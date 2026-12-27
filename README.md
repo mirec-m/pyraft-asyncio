@@ -25,7 +25,8 @@ src/
     ├── storage/wal.py       # Atomic CRC32 FileWalStorage (1-worker thread executor) & InMemoryStorage
     └── transport/
         ├── codec.py         # Stdlib JSON/base64 wire codec
-        └── tcp.py           # Length-prefixed AsyncioTcpTransport (bounded drop-on-full queues)
+        ├── tcp.py           # Length-prefixed AsyncioTcpTransport (bounded drop-on-full queues)
+        └── udp.py           # AsyncioUdpTransport with CRC32 framing & automatic fragmentation
 examples/
 ├── benchmark.py             # Load & latency benchmark (memory / WAL / fsync, --compare pipelining)
 ├── demo_cli.py              # Interactive local Raft + KV cluster REPL (failover, snapshots, membership)
@@ -74,8 +75,8 @@ Launch a live local 3-node (or 5-node) Raft + KV cluster with real TCP sockets a
 
 ```bash
 .venv/bin/python examples/demo_cli.py
-# Optional flags:
-.venv/bin/python examples/demo_cli.py --nodes 5 --snapshot-threshold 20
+# Optional flags (5 nodes, UDP transport, auto-compaction):
+.venv/bin/python examples/demo_cli.py --nodes 5 --transport udp --snapshot-threshold 20
 ```
 
 Example session:
@@ -98,6 +99,7 @@ Measure write and ReadIndex read throughput (ops/sec) and p50/p95/p99 latency, o
 
 ```bash
 .venv/bin/python examples/benchmark.py --compare
+.venv/bin/python examples/benchmark.py --transport udp --ops 400 --concurrency 1,16,64
 .venv/bin/python examples/benchmark.py --compare --storage wal-fsync --ops 200 --concurrency 1,16,64
 .venv/bin/python examples/benchmark.py --storage wal-nofsync --ops 400 --concurrency 1,16,64
 ```

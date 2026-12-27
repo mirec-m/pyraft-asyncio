@@ -33,6 +33,7 @@ if _EXAMPLES_DIR not in sys.path:
 from kv_app import KVClient, KVNode, KVStateMachine  # noqa: E402
 from raft import (  # noqa: E402
     AsyncioTcpTransport,
+    AsyncioUdpTransport,
     FileWalStorage,
     InMemoryStorage,
     NodeId,
@@ -43,6 +44,8 @@ from raft import (  # noqa: E402
 from raft.interfaces import Storage  # noqa: E402
 
 StorageMode = Literal["memory", "wal-nofsync", "wal-fsync"]
+TransportMode = Literal["tcp", "udp"]
+BenchTransport = AsyncioTcpTransport | AsyncioUdpTransport
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,14 +103,16 @@ class _BenchCluster:
         num_nodes: int,
         storage_mode: StorageMode,
         config: RaftConfig,
+        transport_mode: TransportMode = "tcp",
         max_queue_size: int = 2048,
     ) -> None:
         self.node_ids: tuple[NodeId, ...] = tuple(f"n{i}" for i in range(1, num_nodes + 1))
         self.storage_mode = storage_mode
+        self.transport_mode = transport_mode
         self.config = config
         self._max_queue_size = max_queue_size
         self._tmp_dir: Path | None = None
-        self.transports: dict[NodeId, AsyncioTcpTransport] = {}
+        self.transports: dict[NodeId, BenchTransport] = {}
         self.storages: dict[NodeId, Storage] = {}
         self.sms: dict[NodeId, KVStateMachine] = {}
         self.raft_nodes: dict[NodeId, RaftNode] = {}
@@ -118,13 +123,23 @@ class _BenchCluster:
             self._tmp_dir = Path(tempfile.mkdtemp(prefix="pyraft-bench-"))
 
         for nid in self.node_ids:
-            transport = AsyncioTcpTransport(
-                nid,
-                "127.0.0.1",
-                0,
-                {},
-                max_queue_size=self._max_queue_size,
-            )
+            transport: BenchTransport
+            if self.transport_mode == "udp":
+                transport = AsyncioUdpTransport(
+                    nid,
+                    "127.0.0.1",
+                    0,
+                    {},
+                    max_recv_queue_size=self._max_queue_size,
+                )
+            else:
+                transport = AsyncioTcpTransport(
+                    nid,
+                    "127.0.0.1",
+                    0,
+                    {},
+                    max_queue_size=self._max_queue_size,
+                )
             await transport.start()
             self.transports[nid] = transport
 
@@ -263,6 +278,7 @@ async def run_suite(
     concurrencies: list[int],
     payload_bytes: int,
     config: RaftConfig,
+    transport_mode: TransportMode = "tcp",
 ) -> list[BenchResult]:
     results: list[BenchResult] = []
     for conc in concurrencies:
@@ -270,6 +286,7 @@ async def run_suite(
             num_nodes=num_nodes,
             storage_mode=storage_mode,
             config=config,
+            transport_mode=transport_mode,
         )
         await cluster.start()
         try:
@@ -333,6 +350,12 @@ def format_comparison(
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Load & latency benchmark for pyraft-asyncio.")
     parser.add_argument("--nodes", type=int, default=3, help="Cluster size (default: 3).")
+    parser.add_argument(
+        "--transport",
+        choices=("tcp", "udp"),
+        default="tcp",
+        help="Network transport protocol (default: tcp).",
+    )
     parser.add_argument(
         "--storage",
         choices=("memory", "wal-nofsync", "wal-fsync"),
@@ -411,6 +434,7 @@ def main(argv: list[str] | None = None) -> None:
                 concurrencies=concurrencies,
                 payload_bytes=args.payload_bytes,
                 config=base_cfg,
+                transport_mode=args.transport,
             )
         )
         opt_res = asyncio.run(
@@ -421,20 +445,22 @@ def main(argv: list[str] | None = None) -> None:
                 concurrencies=concurrencies,
                 payload_bytes=args.payload_bytes,
                 config=opt_cfg,
+                transport_mode=args.transport,
             )
         )
         print(
             format_results(
-                f"Baseline (nodes={args.nodes}, storage={args.storage}, "
-                f"pipeline=False, max_batch=1)",
+                f"Baseline (nodes={args.nodes}, transport={args.transport}, "
+                f"storage={args.storage}, pipeline=False, max_batch=1)",
                 base_res,
             )
         )
         print()
         print(
             format_results(
-                f"Optimized (nodes={args.nodes}, storage={args.storage}, "
-                f"pipeline=True, max_inflight={args.max_inflight}, max_batch={args.max_batch})",
+                f"Optimized (nodes={args.nodes}, transport={args.transport}, "
+                f"storage={args.storage}, pipeline=True, "
+                f"max_inflight={args.max_inflight}, max_batch={args.max_batch})",
                 opt_res,
             )
         )
@@ -458,12 +484,14 @@ def main(argv: list[str] | None = None) -> None:
             concurrencies=concurrencies,
             payload_bytes=args.payload_bytes,
             config=config,
+            transport_mode=args.transport,
         )
     )
     print(
         format_results(
-            f"pyraft-asyncio benchmark (nodes={args.nodes}, storage={args.storage}, "
-            f"payload={args.payload_bytes}B, pipeline={args.pipeline}, max_batch={args.max_batch})",
+            f"pyraft-asyncio benchmark (nodes={args.nodes}, transport={args.transport}, "
+            f"storage={args.storage}, payload={args.payload_bytes}B, "
+            f"pipeline={args.pipeline}, max_batch={args.max_batch})",
             results,
         )
     )

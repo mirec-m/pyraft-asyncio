@@ -25,6 +25,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 # Allow running directly via `python examples/demo_cli.py` without setting PYTHONPATH.
 _EXAMPLES_DIR = str(Path(__file__).resolve().parent)
@@ -34,6 +35,7 @@ if _EXAMPLES_DIR not in sys.path:
 from kv_app import ClusterUnavailableError, KVClient, KVNode, KVStateMachine  # noqa: E402
 from raft import (  # noqa: E402
     AsyncioTcpTransport,
+    AsyncioUdpTransport,
     FileWalStorage,
     NodeId,
     RaftConfig,
@@ -41,6 +43,9 @@ from raft import (  # noqa: E402
     RaftNode,
     Role,
 )
+
+TransportKind = Literal["tcp", "udp"]
+DemoTransport = AsyncioTcpTransport | AsyncioUdpTransport
 
 
 @dataclass
@@ -53,7 +58,7 @@ class _NodeSlot:
     raft: RaftNode | None = None
     kv: KVNode | None = None
     sm: KVStateMachine | None = None
-    transport: AsyncioTcpTransport | None = None
+    transport: DemoTransport | None = None
     storage: FileWalStorage | None = None
     port: int | None = None
 
@@ -68,10 +73,12 @@ class DemoCluster:
         data_dir: Path | None = None,
         config: RaftConfig | None = None,
         request_timeout: float = 2.0,
+        transport_kind: TransportKind = "tcp",
     ) -> None:
         if num_nodes < 1:
             raise ValueError("num_nodes must be >= 1")
         self._num_nodes = num_nodes
+        self._transport_kind: TransportKind = transport_kind
         self._owns_dir = data_dir is None
         self.data_dir = (
             Path(tempfile.mkdtemp(prefix="pyraft-demo-")) if data_dir is None else Path(data_dir)
@@ -96,6 +103,11 @@ class DemoCluster:
     def node_ids(self) -> tuple[NodeId, ...]:
         return tuple(self._slots.keys())
 
+    def _make_transport(self, node_id: NodeId) -> DemoTransport:
+        if self._transport_kind == "udp":
+            return AsyncioUdpTransport(node_id, "127.0.0.1", 0, {})
+        return AsyncioTcpTransport(node_id, "127.0.0.1", 0, {})
+
     async def start(self) -> None:
         """Start all initial cluster nodes and wait briefly for an initial leader."""
         if self._started:
@@ -103,11 +115,11 @@ class DemoCluster:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         initial_ids = [f"n{i}" for i in range(1, self._num_nodes + 1)]
 
-        # 1. Start TCP transports first so every node gets an OS-assigned localhost port.
+        # 1. Start transports first so every node gets an OS-assigned localhost port.
         for nid in initial_ids:
             node_dir = self.data_dir / nid
             node_dir.mkdir(parents=True, exist_ok=True)
-            transport = AsyncioTcpTransport(nid, "127.0.0.1", 0, {})
+            transport = self._make_transport(nid)
             await transport.start()
             self._slots[nid] = _NodeSlot(
                 node_id=nid,
@@ -262,7 +274,7 @@ class DemoCluster:
         if slot.running:
             return f"Node {node_id} is already running."
 
-        transport = AsyncioTcpTransport(node_id, "127.0.0.1", 0, {})
+        transport = self._make_transport(node_id)
         await transport.start()
         slot.transport = transport
         slot.port = transport.bound_port
@@ -292,7 +304,7 @@ class DemoCluster:
         current_voters = list(leader_raft.status().voters)
         node_dir = self.data_dir / node_id
         node_dir.mkdir(parents=True, exist_ok=True)
-        transport = AsyncioTcpTransport(node_id, "127.0.0.1", 0, {})
+        transport = self._make_transport(node_id)
         await transport.start()
         slot = _NodeSlot(
             node_id=node_id,
@@ -598,6 +610,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Initial number of voting Raft nodes (default: 3).",
     )
     parser.add_argument(
+        "--transport",
+        choices=("tcp", "udp"),
+        default="tcp",
+        help="Network transport protocol (default: tcp).",
+    )
+    parser.add_argument(
         "--data-dir",
         type=Path,
         default=None,
@@ -642,6 +660,7 @@ def main(argv: list[str] | None = None) -> None:
         num_nodes=args.nodes,
         data_dir=args.data_dir,
         config=config,
+        transport_kind=args.transport,
     )
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(run_repl(cluster))

@@ -4,6 +4,7 @@ from raft.core import (
     ApplyEntriesEffect,
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
+    ClientProposalBatchEvent,
     ClientProposalEvent,
     ConfigChangeCommittedEffect,
     ConfigChangeEvent,
@@ -33,7 +34,7 @@ from raft.core import (
 from raft.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
 from raft.node import RaftNode
 from raft.storage import FileWalStorage, InMemoryStorage, WalCorruptionError
-from raft.transport import AsyncioTcpTransport
+from raft.transport import AsyncioTcpTransport, AsyncioUdpTransport
 from raft.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
@@ -67,8 +68,10 @@ __all__ = [
     "ApplyEntriesEffect",
     "ApplyResult",
     "AsyncioTcpTransport",
+    "AsyncioUdpTransport",
     "CancelElectionTimerEffect",
     "CancelHeartbeatTimerEffect",
+    "ClientProposalBatchEvent",
     "ClientProposalEvent",
     "ConfigChangeCommittedEffect",
     "ConfigChangeError",
