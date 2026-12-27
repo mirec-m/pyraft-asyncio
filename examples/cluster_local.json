@@ -1,0 +1,21 @@
+{
+  "transport": "tcp",
+  "storage": "segmented",
+  "heartbeat_ms": 100,
+  "election_min_ms": 350,
+  "election_max_ms": 700,
+  "nodes": {
+    "n1": {
+      "raft_addr": "127.0.0.1:7001",
+      "client_addr": "127.0.0.1:8001"
+    },
+    "n2": {
+      "raft_addr": "127.0.0.1:7002",
+      "client_addr": "127.0.0.1:8002"
+    },
+    "n3": {
+      "raft_addr": "127.0.0.1:7003",
+      "client_addr": "127.0.0.1:8003"
+    }
+  }
+}

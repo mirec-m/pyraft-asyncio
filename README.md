@@ -138,8 +138,12 @@ src/
         ├── tcp.py           # Length-prefixed AsyncioTcpTransport (bounded queues & timeouts)
         └── udp.py           # AsyncioUdpTransport with CRC32 framing & automatic fragmentation
 examples/
-├── benchmark.py             # Load & latency benchmark (memory / WAL / fsync, --compare pipelining)
-├── demo_cli.py              # Interactive local Raft + KV cluster REPL (failover, snapshots, membership)
+├── benchmark.py             # Load & latency benchmark (memory / WAL / fsync, --compare)
+├── cluster_local.json       # Ready-to-run 3-process localhost cluster configuration
+├── demo_cli.py              # Single-process interactive Raft + KV cluster REPL
+├── kv_cli.py                # Remote HTTP/JSON CLI & REPL for multi-process / multi-machine clusters
+├── kv_http.py               # Zero-dependency stdlib asyncio HTTP/1.1 JSON server & client
+├── kv_server.py             # Standalone Raft + KV server OS process (with peer propagation)
 └── kv_app/                  # Sample linearizable replicated KV store (not bundled in wheel)
     ├── commands.py          # Strict command/result codecs & validation
     ├── state_machine.py     # In-memory KVStateMachine + client dedup sessions + snapshots
@@ -186,6 +190,44 @@ Launch a live local 3-node (or 5-node) Raft + KV cluster with real TCP sockets a
 # Optional flags (5 nodes, UDP transport, auto-compaction):
 .venv/bin/python examples/demo_cli.py --nodes 5 --transport udp --snapshot-threshold 20
 ```
+
+### Multi-Process Cluster (3 Separate Terminals Locally)
+Run 3 real OS processes using [cluster_local.json](examples/cluster_local.json) (press `Ctrl-C` or `kill -9` in any terminal to trigger a real failover, then restart it with the same `--data-dir` to watch WAL/snapshot recovery):
+
+```bash
+# Terminal 1
+.venv/bin/python examples/kv_server.py --id n1 --cluster examples/cluster_local.json --data-dir /tmp/raft-mp/n1
+# Terminal 2
+.venv/bin/python examples/kv_server.py --id n2 --cluster examples/cluster_local.json --data-dir /tmp/raft-mp/n2
+# Terminal 3
+.venv/bin/python examples/kv_server.py --id n3 --cluster examples/cluster_local.json --data-dir /tmp/raft-mp/n3
+
+# Terminal 4 (interactive remote CLI or one-shot commands, or plain curl!)
+.venv/bin/python examples/kv_cli.py --cluster examples/cluster_local.json
+.venv/bin/python examples/kv_cli.py --cluster examples/cluster_local.json put greeting "hello across processes"
+curl -s http://127.0.0.1:8001/status
+```
+
+To dynamically join a 4th process (`n4`) and propagate its address across the cluster:
+```bash
+# Terminal 5: boot n4 in passive --join mode
+.venv/bin/python examples/kv_server.py --id n4 --join --cluster examples/cluster_local.json \
+  --raft-addr 127.0.0.1:7004 --client-addr 127.0.0.1:8004 --data-dir /tmp/raft-mp/n4
+
+# Terminal 4: register n4's addresses on all peers and add it to the Raft voter set
+.venv/bin/python examples/kv_cli.py --cluster examples/cluster_local.json \
+  add-node n4 127.0.0.1:7004 127.0.0.1:8004
+```
+
+### Multi-Machine Cluster (3 Separate Hosts on a LAN/VPN)
+Copy a `cluster.json` containing each host's LAN IP (instead of `127.0.0.1`) to all 3 machines, ensure the Raft peer port (`7001`) and client HTTP port (`8001`) are reachable between hosts, and bind `--raft-listen` / `--client-listen` to `0.0.0.0`:
+
+```bash
+# On host 1 (192.168.1.11) — repeat on host 2 (--id n2) and host 3 (--id n3):
+.venv/bin/python examples/kv_server.py --id n1 --cluster cluster.json \
+  --raft-listen 0.0.0.0:7001 --client-listen 0.0.0.0:8001 --data-dir ./data/n1
+```
+*(Note: the built-in TCP/UDP transports send unencrypted JSON — suitable for localhost, private LANs, or VPN/Tailscale overlays; add TLS before exposing across untrusted networks.)*
 
 ### Load & Latency Benchmark
 Measure write and ReadIndex read throughput (ops/sec) and p50/p95/p99 latency, or compare baseline (`pipeline=False, max_batch=1`) vs pipelined+batched side-by-side:
