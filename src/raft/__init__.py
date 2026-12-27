@@ -33,7 +33,12 @@ from raft.core import (
 )
 from raft.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
 from raft.node import RaftNode
-from raft.storage import FileWalStorage, InMemoryStorage, WalCorruptionError
+from raft.storage import (
+    FileWalStorage,
+    InMemoryStorage,
+    SegmentedWalStorage,
+    WalCorruptionError,
+)
 from raft.transport import AsyncioTcpTransport, AsyncioUdpTransport
 from raft.types import (
     AppendEntriesRequest,
@@ -115,6 +120,7 @@ __all__ = [
     "Role",
     "RpcMessage",
     "RpcReceivedEvent",
+    "SegmentedWalStorage",
     "SendRpcEffect",
     "Snapshot",
     "StartEvent",

@@ -22,7 +22,9 @@ src/
     ├── interfaces.py        # Protocols: StateMachine, Storage, Transport, RaftNodeProtocol
     ├── core.py              # Pure sans-I/O deterministic RaftCore (RaftEvent -> [RaftEffect])
     ├── node.py              # Single-actor asyncio RaftNode (strict Persist-Before-Send)
-    ├── storage/wal.py       # Atomic CRC32 FileWalStorage (1-worker thread executor) & InMemoryStorage
+    ├── storage/
+    │   ├── wal.py           # Atomic CRC32 FileWalStorage (1-worker thread executor) & InMemoryStorage
+    │   └── segmented_wal.py # Rolling SegmentedWalStorage (O(1) old-segment deletion on compaction)
     └── transport/
         ├── codec.py         # Stdlib JSON/base64 wire codec
         ├── tcp.py           # Length-prefixed AsyncioTcpTransport (bounded drop-on-full queues)
