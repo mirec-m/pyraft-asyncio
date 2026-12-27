@@ -226,17 +226,28 @@ def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
         if not cluster.is_up(nid):
             cluster.restart_node(nid)
 
-    assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=10_000)
-    final_leader = cluster.single_leader()
-    assert final_leader is not None
-
     # Final anchor write ensures every node catches up and applies the entire committed prefix.
-    client_seq["c1"] += 1
-    anchor_pid = cluster.submit(
-        final_leader,
-        encode_command(PutCommand("anchor", f"done-{seed}".encode(), "c1", client_seq["c1"])),
-    )
-    assert cluster.run_until(lambda: anchor_pid in cluster.committed_proposals, max_ms=10_000)
+    # Retry if a just-healed in-flight election causes a transient leadership handoff.
+    anchor_pid = -1
+    final_leader: str | None = None
+    for _ in range(5):
+        assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=10_000)
+        final_leader = cluster.single_leader()
+        assert final_leader is not None
+        client_seq["c1"] += 1
+        anchor_pid = cluster.submit(
+            final_leader,
+            encode_command(PutCommand("anchor", f"done-{seed}".encode(), "c1", client_seq["c1"])),
+        )
+
+        def _anchor_done(pid: int = anchor_pid) -> bool:
+            return pid in cluster.committed_proposals or pid in cluster.rejected_proposals
+
+        assert cluster.run_until(_anchor_done, max_ms=10_000)
+        if anchor_pid in cluster.committed_proposals:
+            break
+    assert final_leader is not None
+    assert anchor_pid in cluster.committed_proposals
     anchor_idx = cluster.committed_proposals[anchor_pid][0]
     assert cluster.run_until(
         lambda: all(cluster.node(n).last_applied >= anchor_idx for n in nodes),

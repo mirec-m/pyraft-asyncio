@@ -38,7 +38,7 @@ class LogEntry:
 
 @dataclass(frozen=True, slots=True)
 class HardState:
-    """Durable consensus metadata persisted before responding to RPCs."""
+    """Durable consensus metadata persisted before sending or responding to RPCs."""
 
     current_term: Term = 0
     voted_for: NodeId | None = None
@@ -111,7 +111,11 @@ class RequestVoteResponse:
 
 @dataclass(frozen=True, slots=True)
 class AppendEntriesRequest:
-    """AppendEntries RPC arguments (Figure 2 + ReadIndex heartbeat_ctx)."""
+    """AppendEntries RPC arguments (Figure 2 + ReadIndex heartbeat_ctx).
+
+    ``heartbeat_ctx`` is ``0`` for normal replication/heartbeats or a positive ReadIndex
+    round ID (> 0) echoed back by followers to confirm leadership.
+    """
 
     term: Term
     leader_id: NodeId
@@ -150,10 +154,19 @@ class InstallSnapshotRequest:
 
 @dataclass(frozen=True, slots=True)
 class InstallSnapshotResponse:
-    """InstallSnapshot RPC reply (Figure 13 + installed index hint)."""
+    """InstallSnapshot RPC reply (Figure 13 + installed index and chunk-offset hints).
+
+    Semantics:
+      - ``last_included_index > 0``: Full snapshot installed (or already covered by commit_index).
+      - ``last_included_index == 0`` and ``next_offset is not None``: Non-final chunk accepted;
+        send next chunk starting at byte ``next_offset``.
+      - ``last_included_index == 0`` and ``next_offset is None``: Chunk rejected (stale term,
+        out-of-order offset, or oversized); leader resets transfer to offset 0 on retry.
+    """
 
     term: Term
     last_included_index: LogIndex = 0
+    next_offset: int | None = None
 
 
 RpcMessage = (
@@ -197,16 +210,56 @@ class LeadershipLostError(RaftError):
 
 
 class ProposalTimeoutError(RaftError):
-    """Raised when a proposal or read barrier times out (outcome is AMBIGUOUS)."""
+    """Raised when a proposal, read barrier, or config change times out (outcome is AMBIGUOUS)."""
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        operation: str | None = None,
+        timeout: float | None = None,
+        node_id: NodeId | None = None,
+    ) -> None:
+        self.operation = operation
+        self.timeout = timeout
+        self.node_id = node_id
+        if message is None:
+            parts = [operation or "Operation", "timed out"]
+            if timeout is not None:
+                parts.append(f"after {timeout:.3f}s")
+            if node_id is not None:
+                parts.append(f"on node {node_id!r}")
+            message = " ".join(parts)
+        super().__init__(message)
 
 
 class NodeStoppedError(RaftError):
     """Raised when an operation is attempted on or interrupted by a stopped node."""
 
 
-class ConfigChangeError(RaftError):
-    """Raised when a dynamic membership change is rejected by Raft safety rules."""
+class StorageClosedError(RaftError, RuntimeError):
+    """Raised when load() or persist() is called on a closed Storage backend."""
 
-    def __init__(self, reason: str, message: str | None = None) -> None:
+
+class ConfigChangeError(RaftError):
+    """Raised when a dynamic membership change is rejected by Raft safety rules.
+
+    Retryable reasons: ``"no_current_term_commit"``, ``"config_change_in_progress"``.
+    Permanent reasons: ``"already_member"``, ``"not_member"``, ``"cannot_remove_last_member"``.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        message: str | None = None,
+        *,
+        node_id: NodeId | None = None,
+        leader_id: NodeId | None = None,
+    ) -> None:
         self.reason = reason
-        super().__init__(message or f"Config change rejected: {reason}")
+        self.node_id = node_id
+        self.leader_id = leader_id
+        if message is None:
+            suffix = f" for target {node_id!r}" if node_id is not None else ""
+            message = f"Config change rejected ({reason}){suffix}"
+        super().__init__(message)

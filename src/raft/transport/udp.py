@@ -17,8 +17,10 @@ Why UDP needs a tiny framing header for Raft:
   - **Large messages (total > 1)**: ``send()`` splits oversized RPCs (such as snapshots or
     large log batches) across multiple packets; the receiver reassembles them in memory.
   - **Lost packets & memory safety**: UDP does not retransmit lost packets. Incomplete
-    multi-packet messages expire after ``reassembly_timeout_s`` (and the reassembly table is
-    bounded), while Raft's own heartbeat/election timers naturally retry anything dropped.
+    multi-packet messages expire after ``reassembly_timeout_s`` (swept on each incoming
+    multi-part datagram and verified on lookup so stale fragments never splice across restarts),
+    and total buffered reassembly memory (including per-fragment overhead) is capped by both
+    ``max_inflight_reassemblies`` and ``max_reassembly_bytes``.
   - **Clean error handling**: sending to a stopped peer on localhost triggers ICMP "port
     unreachable" notifications via ``error_received()``; we count and ignore them cleanly.
 """
@@ -26,11 +28,16 @@ Why UDP needs a tiny framing header for Raft:
 from __future__ import annotations
 
 import asyncio
+import logging
+import random
 import struct
 import time
 import zlib
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
+from types import TracebackType
+from typing import Self
 
 from raft.interfaces import Transport
 from raft.transport.codec import decode_rpc, encode_rpc
@@ -39,6 +46,10 @@ from raft.types import NodeId, RpcMessage
 _MAGIC = b"RU"  # "Raft UDP"
 _HEADER_STRUCT = struct.Struct(">2sIHHI")  # (magic, msg_id, part_idx, total_parts, crc32)
 _HEADER_SIZE = _HEADER_STRUCT.size  # 14 bytes
+# Per-fragment overhead charged against max_reassembly_bytes so 1-byte chunk floods cannot
+# amplify Python dict/bytes heap memory far beyond the configured byte budget.
+_PART_OVERHEAD_BYTES = 128
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -49,6 +60,7 @@ class _ReassemblyEntry:
     created_at: float
     parts: dict[int, bytes] = field(default_factory=dict)
     total_bytes: int = 0
+    accounted_bytes: int = 0
 
 
 class _UdpProtocol(asyncio.DatagramProtocol):
@@ -67,7 +79,10 @@ class _UdpProtocol(asyncio.DatagramProtocol):
 
 
 class AsyncioUdpTransport(Transport):
-    """Drop-in fire-and-forget UDP RPC transport for Raft nodes."""
+    """Drop-in fire-and-forget UDP RPC transport for Raft nodes.
+
+    Supports ``async with AsyncioUdpTransport(...)`` for automatic ``start()`` / ``stop()``.
+    """
 
     def __init__(
         self,
@@ -81,7 +96,11 @@ class AsyncioUdpTransport(Transport):
         max_recv_queue_size: int = 1024,
         reassembly_timeout_s: float = 2.0,
         max_inflight_reassemblies: int = 256,
+        max_reassembly_bytes: int = 64 * 1024 * 1024,
+        clock: Callable[[], float] | None = None,
     ) -> None:
+        if not (0 <= listen_port <= 65535):
+            raise ValueError("listen_port must be in [0, 65535]")
         if max_datagram_bytes <= _HEADER_SIZE:
             raise ValueError(f"max_datagram_bytes must be > {_HEADER_SIZE}")
         if max_message_bytes <= 0:
@@ -92,6 +111,8 @@ class AsyncioUdpTransport(Transport):
             raise ValueError("reassembly_timeout_s must be > 0")
         if max_inflight_reassemblies <= 0:
             raise ValueError("max_inflight_reassemblies must be > 0")
+        if max_reassembly_bytes <= 0:
+            raise ValueError("max_reassembly_bytes must be > 0")
 
         self.node_id = node_id
         self._listen_host = listen_host
@@ -101,6 +122,8 @@ class AsyncioUdpTransport(Transport):
         self._max_message_bytes = max_message_bytes
         self._reassembly_timeout_s = reassembly_timeout_s
         self._max_inflight_reassemblies = max_inflight_reassemblies
+        self._max_reassembly_bytes = max_reassembly_bytes
+        self._clock = clock if clock is not None else time.monotonic
 
         self._handler: Callable[[NodeId, RpcMessage], Awaitable[None]] | None = None
         self._transport: asyncio.DatagramTransport | None = None
@@ -109,8 +132,14 @@ class AsyncioUdpTransport(Transport):
             maxsize=max_recv_queue_size
         )
         self._dispatch_task: asyncio.Task[None] | None = None
-        self._reassembly: dict[tuple[tuple[str, int], int], _ReassemblyEntry] = {}
-        self._next_msg_id: int = 0
+        # Insertion-ordered table for O(1) oldest eviction; keyed by (addr, msg_id) because the
+        # Raft sender NodeId lives inside the JSON payload and isn't known until reassembled.
+        self._reassembly: OrderedDict[tuple[tuple[str, int], int], _ReassemblyEntry] = OrderedDict()
+        self._reassembly_bytes: int = 0
+        # Start from a random 32-bit offset so restarting a node on the same port doesn't collide
+        # with in-flight msg_id=1..k fragments still sitting in a peer's reassembly table.
+        self._next_msg_id: int = random.getrandbits(32)
+        self._lifecycle_lock = asyncio.Lock()
         self._stopping = False
 
         self.dropped_count: int = 0
@@ -119,58 +148,98 @@ class AsyncioUdpTransport(Transport):
 
     @property
     def bound_port(self) -> int:
+        """UDP port the socket is currently bound to (raises ``RuntimeError`` if stopped)."""
         if self._bound_port is None:
             raise RuntimeError("Transport has not been started")
         return self._bound_port
 
+    @property
+    def inflight_reassemblies(self) -> int:
+        """Number of incomplete multi-part UDP messages currently buffered (diagnostic helper)."""
+        return len(self._reassembly)
+
     def update_peer_addr(self, peer_id: NodeId, addr: tuple[str, int]) -> None:
-        """Update (or register) a peer's UDP address (useful with ephemeral port 0 or join)."""
+        """Register or update a peer's ``(host, port)`` UDP address."""
         self._peer_addrs[peer_id] = addr
 
+    def remove_peer_addr(self, peer_id: NodeId) -> None:
+        """Remove a peer's UDP address."""
+        self._peer_addrs.pop(peer_id, None)
+
     def set_handler(self, handler: Callable[[NodeId, RpcMessage], Awaitable[None]]) -> None:
+        """Register the async callback invoked for each decoded incoming peer RPC."""
         self._handler = handler
 
     async def start(self) -> None:
-        self._stopping = False
-        loop = asyncio.get_running_loop()
-        transport, _ = await loop.create_datagram_endpoint(
-            lambda: _UdpProtocol(self),
-            local_addr=(self._listen_host, self._listen_port),
-        )
-        self._transport = transport
-        sockname = transport.get_extra_info("sockname")
-        if sockname is not None:
-            self._bound_port = int(sockname[1])
-        self._recv_queue = asyncio.Queue(maxsize=self._recv_queue.maxsize)
-        self._dispatch_task = asyncio.create_task(
-            self._dispatch_loop(),
-            name=f"raft-udp-recv-{self.node_id}",
-        )
+        """Bind the UDP socket and start the receive-dispatch loop (idempotent)."""
+        async with self._lifecycle_lock:
+            if self._transport is not None:
+                return
+            self._stopping = False
+            loop = asyncio.get_running_loop()
+            transport, _ = await loop.create_datagram_endpoint(
+                lambda: _UdpProtocol(self),
+                local_addr=(self._listen_host, self._listen_port),
+            )
+            self._transport = transport
+            sockname = transport.get_extra_info("sockname")
+            if sockname is not None:
+                self._bound_port = int(sockname[1])
+            self._recv_queue = asyncio.Queue(maxsize=self._recv_queue.maxsize)
+            self._dispatch_task = asyncio.create_task(
+                self._dispatch_loop(),
+                name=f"raft-udp-recv-{self.node_id}",
+            )
 
     async def stop(self) -> None:
-        self._stopping = True
-        if self._transport is not None:
-            self._transport.close()
-            self._transport = None
-        if self._dispatch_task is not None:
-            self._dispatch_task.cancel()
-            await asyncio.gather(self._dispatch_task, return_exceptions=True)
-            self._dispatch_task = None
-        self._reassembly.clear()
+        """Close the UDP socket and stop the receive-dispatch loop (idempotent)."""
+        async with self._lifecycle_lock:
+            self._stopping = True
+            if self._transport is not None:
+                self._transport.close()
+                self._transport = None
+            if self._dispatch_task is not None:
+                self._dispatch_task.cancel()
+                await asyncio.gather(self._dispatch_task, return_exceptions=True)
+                self._dispatch_task = None
+            self._bound_port = None
+            self._reassembly.clear()
+            self._reassembly_bytes = 0
+
+    async def __aenter__(self) -> Self:
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.stop()
 
     def send(self, peer_id: NodeId, message: RpcMessage) -> None:
         """Encode and send an RPC via UDP without waiting, splitting large messages into chunks."""
         addr = self._peer_addrs.get(peer_id)
         if addr is None or self._transport is None or self._stopping:
             self.dropped_count += 1
+            if addr is None:
+                _LOGGER.debug("UDP %s dropping RPC to unknown peer %r", self.node_id, peer_id)
             return
 
         payload = encode_rpc(self.node_id, message)
         if len(payload) > self._max_message_bytes:
             self.dropped_count += 1
+            _LOGGER.warning(
+                "UDP %s dropping oversized message (%d bytes > max_message_bytes=%d) to %r",
+                self.node_id,
+                len(payload),
+                self._max_message_bytes,
+                peer_id,
+            )
             return
 
-        # Split into 1 or more packets that fit within max_datagram_bytes.
+        # Split into 1 or more packets; total_parts is encoded in a 16-bit header field (<= 65535).
         chunk_size = self._max_chunk_bytes
         total_parts = max(1, (len(payload) + chunk_size - 1) // chunk_size)
         if total_parts > 0xFFFF:
@@ -185,7 +254,7 @@ class AsyncioUdpTransport(Transport):
         for part_idx in range(total_parts):
             start = part_idx * chunk_size
             chunk = payload[start : start + chunk_size]
-            crc = zlib.crc32(chunk) & 0xFFFFFFFF
+            crc = zlib.crc32(chunk)
             packet = _HEADER_STRUCT.pack(_MAGIC, msg_id, part_idx, total_parts, crc) + chunk
             try:
                 self._transport.sendto(packet, addr)
@@ -193,12 +262,20 @@ class AsyncioUdpTransport(Transport):
                 self.dropped_count += 1
                 return
 
+    def _delete_reassembly(self, key: tuple[tuple[str, int], int]) -> None:
+        entry = self._reassembly.pop(key, None)
+        if entry is not None:
+            self._reassembly_bytes = max(0, self._reassembly_bytes - entry.accounted_bytes)
+
     def _evict_stale_reassemblies(self, now: float) -> None:
-        """Drop expired incomplete messages so lost fragments never leak memory."""
+        """Drop expired incomplete messages from the oldest end of the OrderedDict."""
         cutoff = now - self._reassembly_timeout_s
-        expired = [k for k, entry in self._reassembly.items() if entry.created_at < cutoff]
-        for k in expired:
-            del self._reassembly[k]
+        while self._reassembly:
+            oldest_key, oldest_entry = next(iter(self._reassembly.items()))
+            if oldest_entry.created_at < cutoff:
+                self._delete_reassembly(oldest_key)
+            else:
+                break
 
     def _on_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         if self._stopping or len(data) < _HEADER_SIZE:
@@ -210,7 +287,7 @@ class AsyncioUdpTransport(Transport):
             return
 
         chunk = data[_HEADER_SIZE:]
-        if (zlib.crc32(chunk) & 0xFFFFFFFF) != expected_crc:
+        if zlib.crc32(chunk) != expected_crc:
             return
 
         # Fast path: single-packet RPC (no reassembly table touched).
@@ -218,40 +295,63 @@ class AsyncioUdpTransport(Transport):
             self._decode_and_enqueue(chunk)
             return
 
-        now = time.monotonic()
-        if len(self._reassembly) >= self._max_inflight_reassemblies:
-            self._evict_stale_reassemblies(now)
+        # Reject zero-length chunks in multi-part messages to prevent 65k empty-part dict bombs.
+        if not chunk:
+            return
+
+        now = self._clock()
+        self._evict_stale_reassemblies(now)
 
         key = (addr, msg_id)
         entry = self._reassembly.get(key)
+        if entry is not None and (now - entry.created_at) > self._reassembly_timeout_s:
+            # Never splice fragments into an expired entry (e.g., if a peer restarted).
+            self._delete_reassembly(key)
+            entry = None
+
         if entry is None:
-            if len(self._reassembly) >= self._max_inflight_reassemblies:
-                # Still full after evicting expired entries -> drop oldest incomplete message.
-                oldest_key = min(self._reassembly, key=lambda k: self._reassembly[k].created_at)
-                del self._reassembly[oldest_key]
+            while len(self._reassembly) >= self._max_inflight_reassemblies:
+                oldest_key, _ = next(iter(self._reassembly.items()))
+                self._delete_reassembly(oldest_key)
             entry = _ReassemblyEntry(total_parts=total_parts, created_at=now)
             self._reassembly[key] = entry
         elif entry.total_parts != total_parts:
             # Conflicting header for the same (addr, msg_id); discard safely.
-            del self._reassembly[key]
+            self._delete_reassembly(key)
             return
 
         if part_idx not in entry.parts:
             if entry.total_bytes + len(chunk) > self._max_message_bytes:
-                del self._reassembly[key]
+                self._delete_reassembly(key)
+                return
+            part_cost = len(chunk) + _PART_OVERHEAD_BYTES
+            # Enforce global byte budget (payload + per-fragment dict overhead) across all entries.
+            while (
+                self._reassembly_bytes + part_cost > self._max_reassembly_bytes
+                and len(self._reassembly) > 1
+            ):
+                oldest_key, _ = next(iter(self._reassembly.items()))
+                if oldest_key == key:
+                    break
+                self._delete_reassembly(oldest_key)
+            if self._reassembly_bytes + part_cost > self._max_reassembly_bytes:
+                self._delete_reassembly(key)
                 return
             entry.parts[part_idx] = chunk
             entry.total_bytes += len(chunk)
+            entry.accounted_bytes += part_cost
+            self._reassembly_bytes += part_cost
 
         if len(entry.parts) == entry.total_parts:
-            del self._reassembly[key]
+            self._delete_reassembly(key)
             full_payload = b"".join(entry.parts[i] for i in range(entry.total_parts))
             self._decode_and_enqueue(full_payload)
 
     def _decode_and_enqueue(self, payload: bytes) -> None:
         try:
             sender, message = decode_rpc(payload)
-        except ValueError:
+        except ValueError as exc:
+            _LOGGER.warning("UDP %s dropping malformed RPC: %s", self.node_id, exc)
             return
         try:
             self._recv_queue.put_nowait((sender, message))
@@ -266,4 +366,11 @@ class AsyncioUdpTransport(Transport):
                 break
             sender, message = item
             if self._handler is not None:
-                await self._handler(sender, message)
+                try:
+                    await self._handler(sender, message)
+                except Exception:
+                    _LOGGER.exception(
+                        "UDP %s RPC handler failed for message from %r",
+                        self.node_id,
+                        sender,
+                    )

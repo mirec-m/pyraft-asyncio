@@ -10,32 +10,65 @@ How this module works:
 
 Two strict ordering rules in the list returned by ``step()``:
   1. **Save to disk before sending messages (Figure 2)**: whenever ``current_term``,
-     ``voted_for``, log entries, or a snapshot change, a single ``PersistEffect`` is placed at
-     index 0 of the list so the caller flushes it to disk *before* sending any network messages
-     or replacing the app's state.
+     ``voted_for``, log entries, or a snapshot change, ``_StepContext.finalize()`` inserts a
+     single atomic ``PersistEffect`` at index 0 so the caller flushes it to disk *before*
+     sending any network messages or replacing the app's state.
   2. **Apply to the app before answering clients**: ``ApplyEntriesEffect`` always comes before
-     ``ProposalCommittedEffect`` or ``ReadBarrierReadyEffect`` so the app has already run the
-     command before the client's ``await`` returns.
+     ``ProposalCommittedEffect``, ``ReadBarrierReadyEffect``, or
+     ``ConfigChangeCommittedEffect`` so the app has already run the command before the client's
+     ``await`` returns.
 
 Spec references cited in comments below:
   - **Paper**: Ongaro & Ousterhout (2014), *In Search of an Understandable Consensus Algorithm
     (Extended Version)* — Figures 2, 7, 8, 13 and §§5, 7, 8, 9.6.
   - **Dissertation**: Ongaro (2014), *Consensus: Bridging Theory and Practice* — §4.1 (adding
-    or removing one server at a time), §4.2.2 (leader removing itself), §6.4 (ReadIndex),
-    §9.6 (Pre-Vote and Check-Quorum), plus the July 2015 membership-change erratum.
+    or removing one server at a time), §4.2.2 (leader removing itself), §4.2.3 (ignoring
+    disruptive RequestVote from removed servers), §6.4 (ReadIndex), §9.6 (Pre-Vote and
+    Check-Quorum), plus the July 2015 membership-change erratum.
   - **Students' Guide**: Jon Gjengset / MIT 6.824 *Students' Guide to Raft* — fast log conflict
     skipping and safely handling out-of-order ``AppendEntries`` messages.
 """
 
 from __future__ import annotations
 
-import json
+import logging
 import random
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Literal
+from typing import assert_never
 
+from raft._state import _LeaderState, _RaftLog, _SnapshotReceiver, _StepContext
+from raft.events import (
+    ApplyEntriesEffect,
+    CancelElectionTimerEffect,
+    CancelHeartbeatTimerEffect,
+    ClientProposalBatchEvent,
+    ClientProposalEvent,
+    ConfigChangeCommittedEffect,
+    ConfigChangeEvent,
+    ConfigRejectReason,
+    ElectionTimeoutEvent,
+    HeartbeatTimeoutEvent,
+    InstallSnapshotEffect,
+    PersistEffect,
+    ProposalCommittedEffect,
+    RaftConfig,
+    RaftEffect,
+    RaftEvent,
+    ReadBarrierEvent,
+    ReadBarrierReadyEffect,
+    RejectConfigChangeEffect,
+    RejectProposalEffect,
+    RejectReadBarrierEffect,
+    ResetElectionTimerEffect,
+    ResetHeartbeatTimerEffect,
+    RpcReceivedEvent,
+    SendRpcEffect,
+    StartEvent,
+    TakeSnapshotEvent,
+    decode_voters,
+    encode_voters,
+)
 from raft.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
@@ -56,290 +89,45 @@ from raft.types import (
     Term,
 )
 
-
-@dataclass(frozen=True, slots=True)
-class RaftConfig:
-    """Timing and protocol options for a Raft node."""
-
-    election_timeout_min_ms: int = 150
-    election_timeout_max_ms: int = 300
-    heartbeat_interval_ms: int = 50
-    pre_vote: bool = True
-    append_noop_on_election: bool = True
-    snapshot_threshold_entries: int | None = None
-    use_read_index: bool = True
-    check_quorum: bool = True
-    pipeline: bool = True
-    max_inflight_msgs: int = 64
-    max_batch_size: int = 64
-
-    def __post_init__(self) -> None:
-        if self.heartbeat_interval_ms <= 0:
-            raise ValueError("heartbeat_interval_ms must be > 0")
-        if self.election_timeout_min_ms <= self.heartbeat_interval_ms:
-            raise ValueError("election_timeout_min_ms must be > heartbeat_interval_ms")
-        if self.election_timeout_max_ms < self.election_timeout_min_ms:
-            raise ValueError("election_timeout_max_ms must be >= election_timeout_min_ms")
-        if self.snapshot_threshold_entries is not None and self.snapshot_threshold_entries <= 0:
-            raise ValueError("snapshot_threshold_entries must be > 0")
-        if self.max_inflight_msgs <= 0:
-            raise ValueError("max_inflight_msgs must be > 0")
-        if self.max_batch_size <= 0:
-            raise ValueError("max_batch_size must be > 0")
-
-
-# --- Input Events ---
-
-
-@dataclass(frozen=True, slots=True)
-class StartEvent:
-    """Node startup / post-restart initialization."""
-
-    now_ms: int
-
-
-@dataclass(frozen=True, slots=True)
-class ElectionTimeoutEvent:
-    """Election timer expiration tagged with timer_id to ignore stale firings."""
-
-    now_ms: int
-    timer_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class HeartbeatTimeoutEvent:
-    """Leader heartbeat timer expiration tagged with timer_id to ignore stale firings."""
-
-    now_ms: int
-    timer_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class RpcReceivedEvent:
-    """Incoming peer RPC message."""
-
-    now_ms: int
-    sender: NodeId
-    message: RpcMessage
-
-
-@dataclass(frozen=True, slots=True)
-class ClientProposalEvent:
-    """Client command submission to replicate through the Raft log."""
-
-    now_ms: int
-    proposal_id: int
-    command: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class ClientProposalBatchEvent:
-    """Batch of client commands persisted and replicated together (group commit)."""
-
-    now_ms: int
-    proposals: tuple[tuple[int, bytes], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class ReadBarrierEvent:
-    """Linearizable read barrier request (Dissertation §6.4 ReadIndex or NOOP fallback)."""
-
-    now_ms: int
-    barrier_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class TakeSnapshotEvent:
-    """Compact committed log entries up through last_included_index into a snapshot (§7)."""
-
-    now_ms: int
-    last_included_index: LogIndex
-    data: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class ConfigChangeEvent:
-    """Single-server membership change request (Ongaro Dissertation §4.1)."""
-
-    now_ms: int
-    change_id: int
-    action: Literal["add", "remove"]
-    target_node_id: NodeId
-
-
-RaftEvent = (
-    StartEvent
-    | ElectionTimeoutEvent
-    | HeartbeatTimeoutEvent
-    | RpcReceivedEvent
-    | ClientProposalEvent
-    | ClientProposalBatchEvent
-    | ReadBarrierEvent
-    | TakeSnapshotEvent
-    | ConfigChangeEvent
-)
-
-
-# --- Output Effects ---
-
-
-@dataclass(frozen=True, slots=True)
-class PersistEffect:
-    """Atomic persistence update; MUST complete before any subsequent SendRpcEffect."""
-
-    hard_state: HardState | None = None
-    truncate_from: LogIndex | None = None
-    entries: tuple[LogEntry, ...] = ()
-    snapshot: Snapshot | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SendRpcEffect:
-    """Fire-and-forget peer RPC message."""
-
-    peer_id: NodeId
-    message: RpcMessage
-
-
-@dataclass(frozen=True, slots=True)
-class ResetElectionTimerEffect:
-    """Arm (or replace) the node's election timer."""
-
-    delay_ms: int
-    timer_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class CancelElectionTimerEffect:
-    """Cancel the node's active election timer."""
-
-
-@dataclass(frozen=True, slots=True)
-class ResetHeartbeatTimerEffect:
-    """Arm (or replace) the leader's heartbeat timer."""
-
-    delay_ms: int
-    timer_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class CancelHeartbeatTimerEffect:
-    """Cancel the leader's active heartbeat timer."""
-
-
-@dataclass(frozen=True, slots=True)
-class ApplyEntriesEffect:
-    """Deliver newly committed entries to the state machine in index order."""
-
-    entries: tuple[LogEntry, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class ProposalCommittedEffect:
-    """Notify runtime that a submitted client proposal has been committed."""
-
-    proposal_id: int
-    index: LogIndex
-    term: Term
-
-
-@dataclass(frozen=True, slots=True)
-class RejectProposalEffect:
-    """Notify runtime that a client proposal was rejected or lost leadership."""
-
-    proposal_id: int
-    reason: Literal["not_leader", "leadership_lost"]
-    leader_id: NodeId | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ReadBarrierReadyEffect:
-    """Notify runtime that a read barrier committed and all prior commands applied."""
-
-    barrier_id: int
-    index: LogIndex
-    last_command_index: LogIndex
-
-
-@dataclass(frozen=True, slots=True)
-class RejectReadBarrierEffect:
-    """Notify runtime that a read barrier was rejected or lost leadership."""
-
-    barrier_id: int
-    reason: Literal["not_leader", "leadership_lost"]
-    leader_id: NodeId | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class InstallSnapshotEffect:
-    """Instruct runtime to restore application StateMachine from snapshot."""
-
-    snapshot: Snapshot
-
-
-@dataclass(frozen=True, slots=True)
-class ConfigChangeCommittedEffect:
-    """Notify runtime that a single-server membership change has committed."""
-
-    change_id: int
-    index: LogIndex
-    term: Term
-    voters: tuple[NodeId, ...]
-
-
-ConfigRejectReason = Literal[
-    "not_leader",
-    "leadership_lost",
-    "no_current_term_commit",
-    "config_change_in_progress",
-    "already_member",
-    "not_member",
-    "cannot_remove_last_member",
+__all__ = [
+    "ApplyEntriesEffect",
+    "CancelElectionTimerEffect",
+    "CancelHeartbeatTimerEffect",
+    "ClientProposalBatchEvent",
+    "ClientProposalEvent",
+    "ConfigChangeCommittedEffect",
+    "ConfigChangeEvent",
+    "ConfigRejectReason",
+    "ElectionTimeoutEvent",
+    "HeartbeatTimeoutEvent",
+    "InstallSnapshotEffect",
+    "PersistEffect",
+    "ProposalCommittedEffect",
+    "RaftConfig",
+    "RaftCore",
+    "RaftEffect",
+    "RaftEvent",
+    "ReadBarrierEvent",
+    "ReadBarrierReadyEffect",
+    "RejectConfigChangeEffect",
+    "RejectProposalEffect",
+    "RejectReadBarrierEffect",
+    "ResetElectionTimerEffect",
+    "ResetHeartbeatTimerEffect",
+    "RpcReceivedEvent",
+    "SendRpcEffect",
+    "StartEvent",
+    "TakeSnapshotEvent",
+    "decode_voters",
+    "encode_voters",
 ]
 
 
-@dataclass(frozen=True, slots=True)
-class RejectConfigChangeEffect:
-    """Notify runtime that a membership change was rejected."""
-
-    change_id: int
-    reason: ConfigRejectReason
-    leader_id: NodeId | None = None
-
-
-RaftEffect = (
-    PersistEffect
-    | SendRpcEffect
-    | ResetElectionTimerEffect
-    | CancelElectionTimerEffect
-    | ResetHeartbeatTimerEffect
-    | CancelHeartbeatTimerEffect
-    | ApplyEntriesEffect
-    | ProposalCommittedEffect
-    | RejectProposalEffect
-    | ReadBarrierReadyEffect
-    | RejectReadBarrierEffect
-    | InstallSnapshotEffect
-    | ConfigChangeCommittedEffect
-    | RejectConfigChangeEffect
-)
-
-
-def encode_voters(voters: Sequence[NodeId]) -> bytes:
-    """Encode sorted unique voting member IDs for EntryKind.CONFIG log entries."""
-    return json.dumps(sorted(set(voters)), separators=(",", ":")).encode("utf-8")
-
-
-def decode_voters(data: bytes) -> tuple[NodeId, ...]:
-    """Decode voting member IDs from an EntryKind.CONFIG log entry."""
-    raw = json.loads(data.decode("utf-8"))
-    if not isinstance(raw, list) or not all(isinstance(v, str) for v in raw):
-        raise ValueError("Invalid CONFIG entry payload")
-    return tuple(sorted(set(raw)))
-
-
 class RaftCore:
-    """Pure synchronous, deterministic Raft state machine."""
+    """Pure synchronous, deterministic Raft consensus state machine.
+
+    Feed events via ``step(event)`` and execute the returned ``RaftEffect`` list in order.
+    """
 
     def __init__(
         self,
@@ -351,7 +139,11 @@ class RaftCore:
         *,
         join: bool = False,
     ) -> None:
+        if not node_id:
+            raise ValueError("node_id must be non-empty")
         peer_tuple = tuple(peers)
+        if any(not p for p in peer_tuple):
+            raise ValueError("peers must contain non-empty node IDs")
         if node_id in peer_tuple:
             raise ValueError(f"node_id {node_id!r} must not appear in peers")
         if len(set(peer_tuple)) != len(peer_tuple):
@@ -369,40 +161,10 @@ class RaftCore:
         self._config = config if config is not None else RaftConfig()
         self._rng = rng if rng is not None else random.Random()
 
-        # How the in-memory log list is indexed:
-        #   self._log[0] is ALWAYS a placeholder entry whose (index, term) marks the start of
-        #   our kept log — either (0, 0) initially, or (snapshot_index, snapshot_term) after
-        #   compaction. Real log entries live in self._log[1:].
-        #   Example: if a snapshot covers entries 1..100, then self._log[0] has index=100, and
-        #   entry 101 sits at self._log[1] (`_offset(idx) = idx - self._log[0].index`).
-        #   Keeping this placeholder avoids special-case code when checking prev_log_index == 0
-        #   or prev_log_index == snapshot_index.
-        self._snapshot: Snapshot | None = None
-        if persisted is not None and persisted.snapshot is not None:
-            snap = persisted.snapshot
-            self._snapshot = snap
-            self._log: list[LogEntry] = [
-                LogEntry(
-                    index=snap.last_included_index,
-                    term=snap.last_included_term,
-                    kind=EntryKind.NOOP,
-                )
-            ]
-            start_idx = snap.last_included_index + 1
-        else:
-            self._log = [LogEntry(index=0, term=0, kind=EntryKind.NOOP)]
-            start_idx = 1
-
+        self._log_state = _RaftLog(persisted)
         if persisted is not None:
             self._current_term: Term = persisted.hard_state.current_term
             self._voted_for: NodeId | None = persisted.hard_state.voted_for
-            for expected_idx, entry in enumerate(persisted.entries, start=start_idx):
-                if entry.index != expected_idx:
-                    raise ValueError(
-                        f"Persisted log entries must be contiguous {start_idx}..N; "
-                        f"expected index {expected_idx}, got {entry.index}"
-                    )
-                self._log.append(entry)
         else:
             self._current_term = 0
             self._voted_for = None
@@ -413,62 +175,24 @@ class RaftCore:
         self._role: Role = Role.FOLLOWER
         self._leader_id: NodeId | None = None
         self._pre_voting: bool = False
-        snap_idx = self._log[0].index
+        snap_idx = self._log_state.snapshot_index
         self._commit_index: LogIndex = snap_idx
         self._last_applied: LogIndex = snap_idx
-
-        # Leader-only progress maps (Figure 2), reset fresh every time a node becomes leader.
-        self._next_index: dict[NodeId, LogIndex] = {}
-        self._match_index: dict[NodeId, LogIndex] = {}
-        # Pipelining state (leader-only):
-        #   - _peer_probing[peer]: True until a peer confirms it matches our log (or after a
-        #     mismatch/snapshot). While probing, we wait for a reply before moving next_index.
-        #     Once False ("replicate mode"), we optimistically advance next_index after each
-        #     send so back-to-back writes don't resend already-sent entries over the network.
-        #   - _inflight[peer]: last log index of each unacknowledged pipelined AppendEntries
-        #     message, capped at config.max_inflight_msgs to prevent flooding a slow peer.
-        #   - _peer_commit_sent[peer]: highest leader_commit value sent to this peer so far.
-        self._peer_probing: dict[NodeId, bool] = {}
-        self._inflight: dict[NodeId, deque[LogIndex]] = {}
-        self._peer_commit_sent: dict[NodeId, LogIndex] = {}
-        self._votes_granted: set[NodeId] = set()
-        self._pre_votes_granted: set[NodeId] = set()
-
-        # In-flight client requests on the leader, keyed by log index -> (term_written, req_id).
-        # Saving the term lets _apply_committed() tell if a different leader overwrote that log
-        # slot with a newer term, so we reject the old client request instead of lying.
-        self._pending_proposals: dict[LogIndex, tuple[Term, int]] = {}
-        self._pending_read_barriers: dict[LogIndex, tuple[Term, int]] = {}
-        self._pending_config_changes: dict[LogIndex, tuple[Term, int, tuple[NodeId, ...]]] = {}
-
-        # ReadIndex (§6.4) state for fast reads without writing to the log:
-        #   - _read_index_waiting_commit: read requests waiting for the new leader to commit
-        #     at least one entry in its own term (usually its startup NOOP) first.
-        #   - _read_index_pending: barrier_id -> (commit_index_to_wait_for, round_id, peers_acked).
-        self._read_index_waiting_commit: list[int] = []
-        self._read_index_pending: dict[int, tuple[LogIndex, int, set[NodeId]]] = {}
-        self._read_index_round_seq: int = 0
-
-        # Check-Quorum (§9.6): tracks when the leader last got a reply from each voting peer.
-        self._leader_elected_at_ms: int = 0
-        self._peer_last_ack_ms: dict[NodeId, int] = {}
-
         # Highest user COMMAND index applied so far (ignores internal NOOP/CONFIG entries).
         self._last_applied_command_index: LogIndex = snap_idx
-        # Log index of the newest CONFIG entry (0 if we are still on the startup voter list).
+        # Log index of the newest CONFIG entry (0 if still on the startup voter list).
         self._latest_config_index: LogIndex = 0
-        # Becomes True once this leader commits at least one entry from its own term
-        # (needed before serving ReadIndex reads or starting membership changes).
-        self._committed_in_current_term: bool = False
-        # Temporary buffer while assembling a multi-chunk InstallSnapshot transfer (Figure 13).
-        self._incoming_snapshot_meta: tuple[LogIndex, Term] | None = None
-        self._incoming_snapshot_buf: bytearray = bytearray()
+
+        self._leader: _LeaderState | None = None
+        self._votes_granted: set[NodeId] = set()
+        self._pre_votes_granted: set[NodeId] = set()
+        self._snapshot_rx = _SnapshotReceiver(max_bytes=self._config.max_snapshot_bytes)
 
         # Ever-increasing timer IDs (1, 2, 3...) so if an old, already-reset timer callback
         # still fires late from the event queue, step() recognizes the old ID and ignores it.
         self._election_timer_id: int = 0
         self._heartbeat_timer_id: int = 0
-        # When we last heard from a valid leader (used by Pre-Vote §9.6 to ignore disruptions).
+        # When we last heard from a valid leader (used by Pre-Vote §9.6 & §4.2.3 lease guard).
         self._last_leader_contact_ms: int | None = None
         self._recompute_config_from_log()
 
@@ -518,7 +242,7 @@ class RaftCore:
 
     @property
     def log(self) -> tuple[LogEntry, ...]:
-        return tuple(self._log)
+        return self._log_state.all_entries()
 
     @property
     def hard_state(self) -> HardState:
@@ -526,26 +250,26 @@ class RaftCore:
 
     @property
     def next_index(self) -> dict[NodeId, LogIndex]:
-        return dict(self._next_index)
+        return dict(self._leader.next_index) if self._leader is not None else {}
 
     @property
     def match_index(self) -> dict[NodeId, LogIndex]:
-        return dict(self._match_index)
+        return dict(self._leader.match_index) if self._leader is not None else {}
 
     @property
     def snapshot_index(self) -> LogIndex:
-        return self._log[0].index
+        return self._log_state.snapshot_index
 
     @property
     def snapshot_term(self) -> Term:
-        return self._log[0].term
+        return self._log_state.snapshot_term
 
     @property
     def snapshot(self) -> Snapshot | None:
-        return self._snapshot
+        return self._log_state.snapshot
 
     def status(self) -> NodeStatus:
-        last = self._log[-1]
+        """Return a read-only diagnostic snapshot of this node's current consensus state."""
         return NodeStatus(
             node_id=self._node_id,
             role=self._role,
@@ -553,19 +277,19 @@ class RaftCore:
             leader_id=self._leader_id,
             commit_index=self._commit_index,
             last_applied=self._last_applied,
-            last_log_index=last.index,
-            last_log_term=last.term,
-            snapshot_index=self._log[0].index,
-            snapshot_term=self._log[0].term,
+            last_log_index=self._log_state.last_index,
+            last_log_term=self._log_state.last_term,
+            snapshot_index=self._log_state.snapshot_index,
+            snapshot_term=self._log_state.snapshot_term,
             voters=self._voters,
         )
 
     def step(self, event: RaftEvent) -> list[RaftEffect]:
         """Process a single event synchronously and return ordered side effects."""
-        effects: list[RaftEffect] = []
+        ctx = _StepContext()
         match event:
             case StartEvent():
-                self._arm_election_timer(effects)
+                self._arm_election_timer(ctx)
             case ElectionTimeoutEvent():
                 # Ignore old timer IDs, leader ticks, and non-voting/removed nodes (a node
                 # that is not in _voters must never start elections or bump cluster terms).
@@ -575,128 +299,105 @@ class RaftCore:
                     and self._node_id in self._voters
                 ):
                     if self._config.pre_vote and self._peers:
-                        self._start_pre_vote(effects)
+                        self._start_pre_vote(ctx)
                     else:
-                        self._start_election(event.now_ms, effects)
+                        self._start_election(event.now_ms, ctx)
             case HeartbeatTimeoutEvent():
                 if event.timer_id == self._heartbeat_timer_id and self._role is Role.LEADER:
                     if self._check_quorum_lost(event.now_ms):
                         # Leader lost contact with a majority; step down quietly (§9.6).
-                        self._become_follower(self._current_term, leader_id=None, effects=effects)
-                        self._arm_election_timer(effects)
+                        self._become_follower(self._current_term, leader_id=None, ctx=ctx)
+                        self._arm_election_timer(ctx)
                     else:
-                        self._send_append_entries_to_all(effects, force_heartbeat=True)
-                        self._arm_heartbeat_timer(effects)
+                        self._send_append_entries_to_all(ctx, force_heartbeat=True)
+                        self._arm_heartbeat_timer(ctx)
             case RpcReceivedEvent():
-                self._handle_rpc(event.now_ms, event.sender, event.message, effects)
+                self._handle_rpc(event.now_ms, event.sender, event.message, ctx)
             case ClientProposalEvent():
-                self._handle_client_proposal(event, effects)
+                self._handle_client_proposal(event, ctx)
             case ClientProposalBatchEvent():
-                self._handle_client_proposal_batch(event, effects)
+                self._handle_client_proposal_batch(event, ctx)
             case ReadBarrierEvent():
-                self._handle_read_barrier(event, effects)
+                self._handle_read_barrier(event, ctx)
             case TakeSnapshotEvent():
-                self._handle_take_snapshot(event, effects)
+                self._handle_take_snapshot(event, ctx)
             case ConfigChangeEvent():
-                self._handle_config_change(event, effects)
-        return effects
+                self._handle_config_change(event, ctx)
+            case _:
+                assert_never(event)
+        return ctx.finalize(self.hard_state)
 
     # --- Internal helpers ---
-
-    def _snapshot_index(self) -> LogIndex:
-        return self._log[0].index
-
-    def _snapshot_term(self) -> Term:
-        return self._log[0].term
-
-    def _offset(self, index: LogIndex) -> int:
-        return index - self._log[0].index
-
-    def _entry_at(self, index: LogIndex) -> LogEntry:
-        return self._log[index - self._log[0].index]
-
-    def _term_at(self, index: LogIndex) -> Term:
-        return self._log[index - self._log[0].index].term
-
-    def _entries_from(self, index: LogIndex) -> tuple[LogEntry, ...]:
-        return tuple(self._log[index - self._log[0].index :])
-
-    def _last_log_index(self) -> LogIndex:
-        return self._log[-1].index
-
-    def _last_log_term(self) -> Term:
-        return self._log[-1].term
 
     def _quorum(self) -> int:
         return len(self._voters) // 2 + 1
 
     def _voters_at(self, target_index: LogIndex) -> tuple[NodeId, ...]:
-        """Compute active voters as of target_index (used for snapshots and log recompute)."""
-        if self._snapshot is not None and self._snapshot.voters:
-            voters = self._snapshot.voters
-        else:
-            voters = self._initial_voters
-        for entry in self._log[1:]:
+        """Compute active voters as of target_index (used for snapshots)."""
+        snap = self._log_state.snapshot
+        voters = snap.voters if (snap is not None and snap.voters) else self._initial_voters
+        for entry in self._log_state.real_entries():
             if entry.index > target_index:
                 break
             if entry.kind is EntryKind.CONFIG:
                 voters = decode_voters(entry.command)
         return voters
 
-    def _recompute_config_from_log(self) -> None:
-        """Apply the latest voter list found in our snapshot + log.
-
-        Per Dissertation §4.1, a node switches to a new voter list the moment the ``CONFIG``
-        entry is added to its log — NOT when it commits. Re-scanning from ``snapshot`` +
-        ``_log`` on every append or rollback automatically undoes an uncommitted config change
-        if a new leader overwrites it.
-        """
-        if self._snapshot is not None and self._snapshot.voters:
-            voters = self._snapshot.voters
-            cfg_idx = self._snapshot_index()
-        else:
-            voters = self._initial_voters
-            cfg_idx = 0
-        for entry in self._log[1:]:
-            if entry.kind is EntryKind.CONFIG:
-                voters = decode_voters(entry.command)
-                cfg_idx = entry.index
+    def _apply_config(
+        self,
+        voters: tuple[NodeId, ...],
+        cfg_idx: LogIndex,
+        *,
+        grace_now_ms: int | None = None,
+    ) -> None:
+        """Activate a new voter list and synchronize leader tracking maps if leading."""
         self._voters = voters
         self._peers = tuple(v for v in voters if v != self._node_id)
         self._latest_config_index = cfg_idx
+        if self._leader is not None:
+            self._leader.sync_peers(
+                self._peers,
+                self._voters,
+                self._log_state.last_index + 1,
+                grace_now_ms=grace_now_ms,
+            )
 
-        # If we are the leader, add tracking entries for new peers and drop removed ones.
-        if self._role is Role.LEADER:
-            next_idx = self._last_log_index() + 1
-            for peer in self._peers:
-                if peer not in self._next_index:
-                    self._next_index[peer] = next_idx
-                    self._match_index[peer] = 0
-                    self._peer_probing[peer] = True
-                    self._inflight[peer] = deque()
-                    self._peer_commit_sent[peer] = 0
-            for obsolete in list(self._next_index):
-                if obsolete not in self._peers:
-                    del self._next_index[obsolete]
-                    self._match_index.pop(obsolete, None)
-                    self._peer_probing.pop(obsolete, None)
-                    self._inflight.pop(obsolete, None)
-                    self._peer_commit_sent.pop(obsolete, None)
+    def _recompute_config_from_log(self, *, grace_now_ms: int | None = None) -> None:
+        """Apply the latest voter list found in our snapshot + log.
+
+        Per Dissertation §4.1, a node switches to a new voter list the moment the ``CONFIG``
+        entry is added to its log — NOT when it commits. Re-scanning on startup, snapshot
+        install, or truncation covering ``_latest_config_index`` automatically undoes an
+        uncommitted config change if a new leader overwrites it.
+        """
+        snap = self._log_state.snapshot
+        if snap is not None and snap.voters:
+            voters = snap.voters
+            cfg_idx = self._log_state.snapshot_index
+        else:
+            voters = self._initial_voters
+            cfg_idx = 0
+        for entry in self._log_state.real_entries():
+            if entry.kind is EntryKind.CONFIG:
+                voters = decode_voters(entry.command)
+                cfg_idx = entry.index
+        self._apply_config(voters, cfg_idx, grace_now_ms=grace_now_ms)
 
     def _is_log_up_to_date(self, last_log_index: LogIndex, last_log_term: Term) -> bool:
-        """Raft §5.4.1: a candidate's log is at least as up-to-date if its last term is higher,
-        or the terms match and its log is at least as long.
+        """Raft §5.4.1: candidate's log is at least as up-to-date if its last term is higher,
+        or terms match and its log is at least as long.
         """
-        my_term = self._last_log_term()
+        my_term = self._log_state.last_term
         if last_log_term != my_term:
             return last_log_term > my_term
-        return last_log_index >= self._last_log_index()
+        return last_log_index >= self._log_state.last_index
 
     def _has_recent_leader(self, now_ms: int) -> bool:
-        """True if we heard from a valid leader recently (within election_timeout_min_ms).
+        """True if we heard from a valid leader within ``election_timeout_min_ms``.
 
-        Used by Pre-Vote (§9.6): if our cluster already has a healthy leader sending heartbeats,
-        refuse to help a disconnected/rejoining node start a disruptive election.
+        Uses ``min_ms`` (the shortest time any healthy follower can time out) so rejecting
+        disruptive Pre-Votes or non-voter RequestVotes inside this window never delays real
+        failovers.
         """
         if self._role is Role.LEADER:
             return True
@@ -705,16 +406,21 @@ class RaftCore:
         return (now_ms - self._last_leader_contact_ms) < self._config.election_timeout_min_ms
 
     def _check_quorum_lost(self, now_ms: int) -> bool:
-        """Check-Quorum (§9.6): True if the leader hasn't heard from a majority recently."""
-        if not self._config.check_quorum:
+        """Check-Quorum (§9.6): True if the leader hasn't heard from a majority recently.
+
+        Uses ``election_timeout_max_ms`` (rather than ``min_ms``) to avoid false step-downs
+        from brief network jitter while still stepping down a partitioned leader within one
+        election window.
+        """
+        if not self._config.check_quorum or self._leader is None:
             return False
         window = self._config.election_timeout_max_ms
         # Give a brand-new leader one full timeout window before expecting peer replies.
-        if (now_ms - self._leader_elected_at_ms) < window:
+        if (now_ms - self._leader.elected_at_ms) < window:
             return False
         active = 1 if self._node_id in self._voters else 0
         for peer in self._peers:
-            last_ack = self._peer_last_ack_ms.get(peer)
+            last_ack = self._leader.peer_last_ack_ms.get(peer)
             if last_ack is not None and (now_ms - last_ack) < window:
                 active += 1
         return active < self._quorum()
@@ -725,18 +431,18 @@ class RaftCore:
             self._config.election_timeout_max_ms,
         )
 
-    def _arm_election_timer(self, effects: list[RaftEffect]) -> None:
+    def _arm_election_timer(self, ctx: _StepContext) -> None:
         self._election_timer_id += 1
-        effects.append(
+        ctx.emit(
             ResetElectionTimerEffect(
                 delay_ms=self._next_election_timeout_ms(),
                 timer_id=self._election_timer_id,
             )
         )
 
-    def _arm_heartbeat_timer(self, effects: list[RaftEffect]) -> None:
+    def _arm_heartbeat_timer(self, ctx: _StepContext) -> None:
         self._heartbeat_timer_id += 1
-        effects.append(
+        ctx.emit(
             ResetHeartbeatTimerEffect(
                 delay_ms=self._config.heartbeat_interval_ms,
                 timer_id=self._heartbeat_timer_id,
@@ -747,109 +453,99 @@ class RaftCore:
         self,
         term: Term,
         leader_id: NodeId | None,
-        effects: list[RaftEffect],
-    ) -> bool:
-        """Step down to FOLLOWER; returns True if saved term/vote changed and must hit disk.
+        ctx: _StepContext,
+    ) -> None:
+        """Step down to FOLLOWER, discarding leader state and rejecting pending client calls.
 
-        If this node was the leader, every pending client write, read barrier, and config change
-        is rejected right away with ``leadership_lost`` so clients can retry on the new leader
-        instead of hanging until timeout.
+        Marks ``ctx.mark_hard_state_dirty()`` whenever ``current_term`` advances so ``step()``
+        is guaranteed to emit a ``PersistEffect`` before any outbound RPCs.
         """
-        was_leader = self._role is Role.LEADER
-        dirty = False
+        prev_leader = self._leader
         if term > self._current_term:
             self._current_term = term
             self._voted_for = None
-            dirty = True
+            ctx.mark_hard_state_dirty()
+            self._snapshot_rx.reset()
+        elif self._role is not Role.FOLLOWER:
+            self._snapshot_rx.reset()
+
         self._role = Role.FOLLOWER
         self._leader_id = leader_id
         self._pre_voting = False
         self._votes_granted.clear()
         self._pre_votes_granted.clear()
-        self._committed_in_current_term = False
-        if was_leader:
-            self._heartbeat_timer_id += 1
-            effects.append(CancelHeartbeatTimerEffect())
-            if self._pending_proposals:
-                for _, proposal_id in self._pending_proposals.values():
-                    effects.append(
-                        RejectProposalEffect(
-                            proposal_id=proposal_id,
-                            reason="leadership_lost",
-                            leader_id=leader_id,
-                        )
-                    )
-                self._pending_proposals.clear()
-            if self._pending_read_barriers:
-                for _, barrier_id in self._pending_read_barriers.values():
-                    effects.append(
-                        RejectReadBarrierEffect(
-                            barrier_id=barrier_id,
-                            reason="leadership_lost",
-                            leader_id=leader_id,
-                        )
-                    )
-                self._pending_read_barriers.clear()
-            if self._read_index_waiting_commit:
-                for barrier_id in self._read_index_waiting_commit:
-                    effects.append(
-                        RejectReadBarrierEffect(
-                            barrier_id=barrier_id,
-                            reason="leadership_lost",
-                            leader_id=leader_id,
-                        )
-                    )
-                self._read_index_waiting_commit.clear()
-            if self._read_index_pending:
-                for barrier_id in self._read_index_pending:
-                    effects.append(
-                        RejectReadBarrierEffect(
-                            barrier_id=barrier_id,
-                            reason="leadership_lost",
-                            leader_id=leader_id,
-                        )
-                    )
-                self._read_index_pending.clear()
-            self._peer_last_ack_ms.clear()
-            self._peer_probing.clear()
-            self._inflight.clear()
-            self._peer_commit_sent.clear()
-            if self._pending_config_changes:
-                for _, change_id, _ in self._pending_config_changes.values():
-                    effects.append(
-                        RejectConfigChangeEffect(
-                            change_id=change_id,
-                            reason="leadership_lost",
-                            leader_id=leader_id,
-                        )
-                    )
-                self._pending_config_changes.clear()
-        return dirty
+        self._leader = None
 
-    def _start_pre_vote(self, effects: list[RaftEffect]) -> None:
+        if prev_leader is not None:
+            self._heartbeat_timer_id += 1
+            ctx.emit(CancelHeartbeatTimerEffect())
+            for _, proposal_id in prev_leader.pending_proposals.values():
+                ctx.emit(
+                    RejectProposalEffect(
+                        proposal_id=proposal_id,
+                        reason="leadership_lost",
+                        leader_id=leader_id,
+                    )
+                )
+            for _, barrier_id in prev_leader.pending_read_barriers.values():
+                ctx.emit(
+                    RejectReadBarrierEffect(
+                        barrier_id=barrier_id,
+                        reason="leadership_lost",
+                        leader_id=leader_id,
+                    )
+                )
+            for barrier_id in prev_leader.read_index_waiting_commit:
+                ctx.emit(
+                    RejectReadBarrierEffect(
+                        barrier_id=barrier_id,
+                        reason="leadership_lost",
+                        leader_id=leader_id,
+                    )
+                )
+            for barrier_id in prev_leader.read_index_pending:
+                ctx.emit(
+                    RejectReadBarrierEffect(
+                        barrier_id=barrier_id,
+                        reason="leadership_lost",
+                        leader_id=leader_id,
+                    )
+                )
+            for _, change_id, _ in prev_leader.pending_config_changes.values():
+                ctx.emit(
+                    RejectConfigChangeEffect(
+                        change_id=change_id,
+                        reason="leadership_lost",
+                        leader_id=leader_id,
+                    )
+                )
+
+    def _start_pre_vote(self, ctx: _StepContext) -> None:
         """Run a §9.6 Pre-Vote check ("would you vote for me?") without bumping our term.
 
-        Stays a FOLLOWER and writes nothing to disk. If this node is cut off from a healthy
-        cluster, peers say "no" without increasing anyone's term — preventing a reconnecting
-        node from forcing unnecessary leader re-elections.
+        Stays a FOLLOWER and writes nothing to disk (including when Pre-Vote replies arrive).
+        If this node is cut off from a healthy cluster, peers say "no" without increasing
+        anyone's term — preventing a reconnecting node from forcing unnecessary re-elections.
         """
         self._role = Role.FOLLOWER
         self._leader_id = None
         self._pre_voting = True
+        self._votes_granted.clear()
         self._pre_votes_granted = {self._node_id}
-        self._arm_election_timer(effects)
+        self._snapshot_rx.reset()
+        self._arm_election_timer(ctx)
 
         req = RequestVoteRequest(
             term=self._current_term + 1,
             candidate_id=self._node_id,
-            last_log_index=self._last_log_index(),
-            last_log_term=self._last_log_term(),
+            last_log_index=self._log_state.last_index,
+            last_log_term=self._log_state.last_term,
             pre_vote=True,
         )
         for peer in self._peers:
-            effects.append(SendRpcEffect(peer_id=peer, message=req))
+            ctx.emit(SendRpcEffect(peer_id=peer, message=req))
 
-    def _start_election(self, now_ms: int, effects: list[RaftEffect]) -> None:
+    def _start_election(self, now_ms: int, ctx: _StepContext) -> None:
         """Become a CANDIDATE, save new term + self-vote to disk, and ask peers for votes."""
         self._current_term += 1
         self._role = Role.CANDIDATE
@@ -858,130 +554,149 @@ class RaftCore:
         self._voted_for = self._node_id
         self._votes_granted = {self._node_id}
         self._pre_votes_granted.clear()
+        self._snapshot_rx.reset()
+        ctx.mark_hard_state_dirty()
 
         if len(self._votes_granted) >= self._quorum():
             # Single-node cluster wins immediately with its own vote.
-            self._become_leader(now_ms, effects, hard_state_dirty=True)
+            self._become_leader(now_ms, ctx)
             return
 
-        # Save to disk BEFORE sending RequestVote (Figure 2): if we crash right after sending,
-        # restarting must remember this term and vote so we never vote twice in the same term.
-        effects.insert(0, PersistEffect(hard_state=self.hard_state))
-
-        self._arm_election_timer(effects)
+        self._arm_election_timer(ctx)
         req = RequestVoteRequest(
             term=self._current_term,
             candidate_id=self._node_id,
-            last_log_index=self._last_log_index(),
-            last_log_term=self._last_log_term(),
+            last_log_index=self._log_state.last_index,
+            last_log_term=self._log_state.last_term,
             pre_vote=False,
         )
         for peer in self._peers:
-            effects.append(SendRpcEffect(peer_id=peer, message=req))
+            ctx.emit(SendRpcEffect(peer_id=peer, message=req))
 
-    def _become_leader(
-        self,
-        now_ms: int,
-        effects: list[RaftEffect],
-        *,
-        hard_state_dirty: bool = False,
-    ) -> None:
+    def _become_leader(self, now_ms: int, ctx: _StepContext) -> None:
         """Initialize leader state, optionally append a §8 NOOP entry, and send heartbeats."""
         self._role = Role.LEADER
         self._leader_id = self._node_id
         self._pre_voting = False
         self._votes_granted.clear()
         self._pre_votes_granted.clear()
-        self._committed_in_current_term = False
+        self._snapshot_rx.reset()
         self._last_leader_contact_ms = now_ms
-        self._leader_elected_at_ms = now_ms
-        self._peer_last_ack_ms.clear()
-        self._read_index_waiting_commit.clear()
-        self._read_index_pending.clear()
 
         # Figure 2: assume peers are caught up (nextIndex = last_log_index + 1) and backtrack
         # if they disagree; matchIndex starts at 0 until each peer confirms what it has.
         # Every peer starts in probe mode until its first successful reply confirms a match.
-        next_idx = self._last_log_index() + 1
-        self._next_index = dict.fromkeys(self._peers, next_idx)
-        self._match_index = dict.fromkeys(self._peers, 0)
-        self._peer_probing = dict.fromkeys(self._peers, True)
-        self._inflight = {peer: deque() for peer in self._peers}
-        self._peer_commit_sent = dict.fromkeys(self._peers, 0)
+        next_idx = self._log_state.last_index + 1
+        self._leader = _LeaderState.initialize(peers=self._peers, next_idx=next_idx, now_ms=now_ms)
 
         # Raft §8: append an empty NOOP entry from our new term right after winning.
         # Because Raft forbids committing entries from *older* terms directly (Figure 8),
         # committing this current-term NOOP pulls along any uncommitted older entries, unlocks
         # fast ReadIndex reads (§6.4), and lets the leader accept membership changes safely.
-        noop_entries: tuple[LogEntry, ...] = ()
+        noop_appended = False
         if self._config.append_noop_on_election:
             noop = LogEntry(
-                index=self._last_log_index() + 1,
+                index=next_idx,
                 term=self._current_term,
                 kind=EntryKind.NOOP,
             )
-            self._log.append(noop)
-            noop_entries = (noop,)
-            # Send the new NOOP right away in our opening batch of AppendEntries.
-            self._next_index = dict.fromkeys(self._peers, noop.index)
+            self._log_state.append(noop)
+            ctx.record_entries((noop,))
+            noop_appended = True
 
-        if hard_state_dirty or noop_entries:
-            effects.insert(
-                0,
-                PersistEffect(
-                    hard_state=self.hard_state if hard_state_dirty else None,
-                    entries=noop_entries,
-                ),
-            )
-
-        if noop_entries:
-            self._maybe_advance_commit_index(effects)
+        if noop_appended:
+            self._maybe_advance_commit_index(ctx)
 
         self._election_timer_id += 1
-        effects.append(CancelElectionTimerEffect())
-        self._send_append_entries_to_all(effects)
-        self._arm_heartbeat_timer(effects)
+        ctx.emit(CancelElectionTimerEffect())
+        self._send_append_entries_to_all(ctx)
+        self._arm_heartbeat_timer(ctx)
+
+    def _send_snapshot_chunk(
+        self,
+        peer: NodeId,
+        ctx: _StepContext,
+        *,
+        force_resend: bool = False,
+    ) -> None:
+        """Stream the compacted snapshot to ``peer`` in chunks of ``snapshot_chunk_bytes``.
+
+        Tracks ``(snapshot_index, offset)`` in ``leader.snapshot_in_flight`` so:
+          - Normal proposals do not duplicate an already in-flight chunk.
+          - Heartbeat retries (``force_resend=True``) re-send the *current* chunk rather than
+            restarting from byte 0 (preventing livelock on multi-chunk transfers).
+          - If a newer snapshot replaced the old one, transfer restarts cleanly at offset 0.
+        """
+        leader = self._leader
+        snap = self._log_state.snapshot
+        if leader is None or snap is None:
+            raise RuntimeError("Cannot send InstallSnapshot without leader state and snapshot")
+        leader.peer_probing[peer] = True
+        inflight = leader.inflight.get(peer)
+        if inflight is not None:
+            inflight.clear()
+
+        existing = leader.snapshot_in_flight.get(peer)
+        if existing is not None and existing[0] == snap.last_included_index:
+            if not force_resend:
+                return
+            offset = existing[1]
+        else:
+            offset = 0
+
+        if offset > len(snap.data):
+            offset = 0
+        leader.snapshot_in_flight[peer] = (snap.last_included_index, offset)
+
+        chunk_size = self._config.snapshot_chunk_bytes
+        chunk = snap.data[offset : offset + chunk_size]
+        done = (offset + len(chunk)) >= len(snap.data)
+        snap_req = InstallSnapshotRequest(
+            term=self._current_term,
+            leader_id=self._node_id,
+            last_included_index=snap.last_included_index,
+            last_included_term=snap.last_included_term,
+            offset=offset,
+            data=chunk,
+            done=done,
+            voters=snap.voters,
+        )
+        ctx.emit(SendRpcEffect(peer_id=peer, message=snap_req))
 
     def _send_append_entries(
         self,
         peer: NodeId,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
         *,
         heartbeat_ctx: int | None = None,
         force_heartbeat: bool = False,
     ) -> None:
-        """Send log entries to a peer (or send our snapshot if that peer fell too far behind)."""
-        next_idx = self._next_index[peer]
-        if next_idx <= self._snapshot_index():
-            # We already deleted the old log entries this peer needs -> send our snapshot (§7).
-            assert self._snapshot is not None
-            self._peer_probing[peer] = True
-            inflight = self._inflight.get(peer)
-            if inflight is not None:
-                inflight.clear()
-            snap_req = InstallSnapshotRequest(
-                term=self._current_term,
-                leader_id=self._node_id,
-                last_included_index=self._snapshot.last_included_index,
-                last_included_term=self._snapshot.last_included_term,
-                offset=0,
-                data=self._snapshot.data,
-                done=True,
-                voters=self._snapshot.voters,
-            )
-            effects.append(SendRpcEffect(peer_id=peer, message=snap_req))
+        """Send log entries to a peer (or stream our snapshot if that peer fell too far behind)."""
+        leader = self._leader
+        if leader is None:
+            return
+        next_idx = leader.next_index[peer]
+        if next_idx <= self._log_state.snapshot_index:
+            # We already deleted the old log entries this peer needs -> stream our snapshot (§7).
+            # Heartbeats re-send the current chunk in case it was dropped; non-heartbeat calls
+            # skip sending duplicate chunks while one is already in flight.
+            self._send_snapshot_chunk(peer, ctx, force_resend=force_heartbeat)
             return
 
-        # Tag normal heartbeats with the latest ReadIndex round number too, so any reply to
-        # later heartbeats also helps finish waiting read barriers.
-        ctx = heartbeat_ctx if heartbeat_ctx is not None else self._read_index_round_seq
+        # Tag every AppendEntries RPC (heartbeats and log replication) with the latest ReadIndex
+        # round number so any reply in our term also helps complete waiting read barriers.
+        read_ctx = heartbeat_ctx if heartbeat_ctx is not None else leader.read_index_round_seq
         prev_idx = next_idx - 1
-        prev_term = self._term_at(prev_idx)
-        entries = self._entries_from(next_idx)
+        prev_term = self._log_state.term_at(prev_idx)
+        entries = self._log_state.entries_from(
+            next_idx,
+            max_entries=self._config.max_entries_per_rpc,
+            max_bytes=self._config.max_bytes_per_rpc,
+        )
 
-        can_pipeline = self._config.pipeline and not self._peer_probing.get(peer, True)
+        can_pipeline = self._config.pipeline and not leader.peer_probing.get(peer, True)
         if can_pipeline and entries:
-            inflight = self._inflight.setdefault(peer, deque())
+            inflight = leader.inflight.setdefault(peer, deque())
             if len(inflight) >= self._config.max_inflight_msgs:
                 # Pipeline window is full for this peer. Skip sending more entries until an ack
                 # frees a slot, unless a heartbeat/ReadIndex specifically needs an empty ping
@@ -997,21 +712,21 @@ class RaftCore:
             prev_log_term=prev_term,
             entries=entries,
             leader_commit=self._commit_index,
-            heartbeat_ctx=ctx,
+            heartbeat_ctx=read_ctx,
         )
-        self._peer_commit_sent[peer] = self._commit_index
-        effects.append(SendRpcEffect(peer_id=peer, message=req))
+        leader.peer_commit_sent[peer] = self._commit_index
+        ctx.emit(SendRpcEffect(peer_id=peer, message=req))
 
         # Optimistic pipelining: advance next_index right after sending so the next proposal
         # sends only the newly appended entry instead of resending everything still in flight.
         if can_pipeline and entries:
             last_sent = entries[-1].index
-            self._next_index[peer] = last_sent + 1
-            self._inflight.setdefault(peer, deque()).append(last_sent)
+            leader.next_index[peer] = last_sent + 1
+            leader.inflight.setdefault(peer, deque()).append(last_sent)
 
     def _send_append_entries_to_all(
         self,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
         *,
         heartbeat_ctx: int | None = None,
         force_heartbeat: bool = False,
@@ -1019,28 +734,26 @@ class RaftCore:
         for peer in self._peers:
             self._send_append_entries(
                 peer,
-                effects,
+                ctx,
                 heartbeat_ctx=heartbeat_ctx,
                 force_heartbeat=force_heartbeat,
             )
 
-    def _notify_commit_to_peers(self, effects: list[RaftEffect]) -> set[NodeId]:
-        """Broadcast an updated commit_index without spamming peers busy with pipelined writes.
-
-        Peers that are idle (no in-flight writes) or have unsent entries get an AppendEntries
-        immediately. Peers with unacked pipelined writes already in flight will receive the
-        updated leader_commit on the next write or as soon as their in-flight queue drains.
-        """
+    def _notify_commit_to_peers(self, ctx: _StepContext) -> set[NodeId]:
+        """Broadcast an updated commit_index without spamming peers busy with pipelined writes."""
+        leader = self._leader
+        if leader is None:
+            return set()
         notified: set[NodeId] = set()
         for peer in self._peers:
-            has_inflight = bool(self._inflight.get(peer))
-            has_unsent = self._next_index[peer] <= self._last_log_index()
+            has_inflight = bool(leader.inflight.get(peer))
+            has_unsent = leader.next_index[peer] <= self._log_state.last_index
             if not self._config.pipeline or not has_inflight or has_unsent:
-                self._send_append_entries(peer, effects)
+                self._send_append_entries(peer, ctx)
                 notified.add(peer)
         return notified
 
-    def _maybe_advance_commit_index(self, effects: list[RaftEffect]) -> bool:
+    def _maybe_advance_commit_index(self, ctx: _StepContext) -> bool:
         """Advance commit_index once a majority holds an entry from our current term (§5.4.2).
 
         Scanning backwards finds the newest index ``n`` stored on a majority of voters. We ONLY
@@ -1048,48 +761,50 @@ class RaftCore:
         older-term entry is unsafe because a future leader could still overwrite it. Once ``n``
         commits, every earlier entry before ``n`` is guaranteed safe and commits too.
         """
+        leader = self._leader
+        if leader is None:
+            return False
         quorum = self._quorum()
         # Dissertation §4.2.2: if the leader is committing its own removal, it is no longer in
         # self._voters, so it MUST NOT count itself toward the new configuration's majority.
         self_vote = 1 if self._node_id in self._voters else 0
-        for n in range(self._last_log_index(), self._commit_index, -1):
-            if self._term_at(n) != self._current_term:
+        for n in range(self._log_state.last_index, self._commit_index, -1):
+            if self._log_state.term_at(n) != self._current_term:
                 continue
             replicated = self_vote + sum(
-                1 for peer in self._peers if self._match_index.get(peer, 0) >= n
+                1 for peer in self._peers if leader.match_index.get(peer, 0) >= n
             )
             if replicated >= quorum:
                 self._commit_index = n
-                self._committed_in_current_term = True
-                self._apply_committed(effects)
-                self._flush_waiting_read_index(effects)
+                leader.committed_in_current_term = True
+                self._apply_committed(ctx)
+                self._flush_waiting_read_index(ctx)
                 return True
         return False
 
-    def _flush_waiting_read_index(self, effects: list[RaftEffect]) -> None:
+    def _flush_waiting_read_index(self, ctx: _StepContext) -> None:
         """Start queued ReadIndex rounds once leader has committed in current_term."""
-        if not self._read_index_waiting_commit or not self._committed_in_current_term:
+        leader = self._leader
+        if (
+            leader is None
+            or not leader.read_index_waiting_commit
+            or not leader.committed_in_current_term
+        ):
             return
-        queued = list(self._read_index_waiting_commit)
-        self._read_index_waiting_commit.clear()
+        queued = list(leader.read_index_waiting_commit)
+        leader.read_index_waiting_commit.clear()
         for barrier_id in queued:
-            self._start_read_index_round(barrier_id, effects)
+            self._start_read_index_round(barrier_id, ctx)
 
-    def _start_read_index_round(self, barrier_id: int, effects: list[RaftEffect]) -> None:
-        """Confirm leadership via a heartbeat round so a read needs no log write (§6.4).
-
-        Why this is needed: a leader cut off by a network split might not know a newer leader
-        was elected, so reading locally could return stale data. Instead we:
-          1. Note ``read_index = commit_index`` (all prior committed writes are at or below it).
-          2. Send a heartbeat tagged with a fresh ``round_id`` to all peers.
-          3. Once a majority reply with ``heartbeat_ctx >= round_id`` in our term, we know we
-             were still the true leader when ``read_index`` was noted, so once the app has
-             applied up to ``read_index`` the read is guaranteed up to date.
-        """
+    def _start_read_index_round(self, barrier_id: int, ctx: _StepContext) -> None:
+        """Confirm leadership via a heartbeat round so a read needs no log write (§6.4)."""
+        leader = self._leader
+        if leader is None:
+            return
         read_index = self._commit_index
         acks: set[NodeId] = {self._node_id} if self._node_id in self._voters else set()
         if len(acks) >= self._quorum():
-            effects.append(
+            ctx.emit(
                 ReadBarrierReadyEffect(
                     barrier_id=barrier_id,
                     index=read_index,
@@ -1097,58 +812,75 @@ class RaftCore:
                 )
             )
             return
-        self._read_index_round_seq += 1
-        round_id = self._read_index_round_seq
-        self._read_index_pending[barrier_id] = (read_index, round_id, acks)
+        leader.read_index_round_seq += 1
+        round_id = leader.read_index_round_seq
+        leader.read_index_pending[barrier_id] = (read_index, round_id, acks)
         # Always send the ReadIndex heartbeat even if a peer's write pipeline window is full.
-        self._send_append_entries_to_all(effects, heartbeat_ctx=round_id, force_heartbeat=True)
+        self._send_append_entries_to_all(ctx, heartbeat_ctx=round_id, force_heartbeat=True)
+
+    def _complete_ready_read_index(self, ctx: _StepContext) -> None:
+        """Emit ReadBarrierReadyEffect for any ReadIndex rounds that already satisfy quorum."""
+        leader = self._leader
+        if leader is None or not leader.read_index_pending:
+            return
+        quorum = self._quorum()
+        voter_set = set(self._voters)
+        ready_ids: list[tuple[int, LogIndex]] = []
+        for barrier_id, (read_index, _, acks) in leader.read_index_pending.items():
+            voter_acks = sum(1 for v in acks if v in voter_set)
+            if voter_acks >= quorum and self._last_applied >= read_index:
+                ready_ids.append((barrier_id, read_index))
+        for barrier_id, read_index in ready_ids:
+            leader.read_index_pending.pop(barrier_id, None)
+            ctx.emit(
+                ReadBarrierReadyEffect(
+                    barrier_id=barrier_id,
+                    index=read_index,
+                    last_command_index=self._last_applied_command_index,
+                )
+            )
 
     def _record_read_index_ack(
         self,
         sender: NodeId,
         heartbeat_ctx: int,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
     ) -> None:
         """Count a peer's heartbeat reply toward any ReadIndex rounds waiting for confirmation."""
-        if heartbeat_ctx <= 0 or not self._read_index_pending or sender not in self._voters:
+        leader = self._leader
+        if (
+            leader is None
+            or heartbeat_ctx <= 0
+            or not leader.read_index_pending
+            or sender not in self._voters
+        ):
             return
-        quorum = self._quorum()
-        ready_ids: list[tuple[int, LogIndex]] = []
-        for barrier_id, (read_index, round_id, acks) in self._read_index_pending.items():
+        for _, round_id, acks in leader.read_index_pending.values():
             # A reply from a later round (>= round_id) also proves leadership for earlier rounds.
             if heartbeat_ctx >= round_id:
                 acks.add(sender)
-                if len(acks) >= quorum and self._last_applied >= read_index:
-                    ready_ids.append((barrier_id, read_index))
-        for barrier_id, read_index in ready_ids:
-            self._read_index_pending.pop(barrier_id, None)
-            effects.append(
-                ReadBarrierReadyEffect(
-                    barrier_id=barrier_id,
-                    index=read_index,
-                    last_command_index=self._last_applied_command_index,
-                )
-            )
+        self._complete_ready_read_index(ctx)
 
-    def _apply_committed(self, effects: list[RaftEffect]) -> None:
+    def _apply_committed(self, ctx: _StepContext) -> None:
         """Hand newly committed entries to the app first, then wake up any waiting clients."""
         if self._commit_index <= self._last_applied:
             return
-        start_off = self._offset(self._last_applied + 1)
-        end_off = self._offset(self._commit_index) + 1
-        to_apply = tuple(self._log[start_off:end_off])
+        to_apply = self._log_state.slice_inclusive(self._last_applied + 1, self._commit_index)
         self._last_applied = self._commit_index
         # Apply entries to the app BEFORE telling clients their requests finished.
-        effects.append(ApplyEntriesEffect(entries=to_apply))
+        ctx.emit(ApplyEntriesEffect(entries=to_apply))
+        leader = self._leader
         for entry in to_apply:
             if entry.kind is EntryKind.COMMAND:
                 self._last_applied_command_index = entry.index
-            pending = self._pending_proposals.pop(entry.index, None)
+            if leader is None:
+                continue
+            pending = leader.pending_proposals.pop(entry.index, None)
             if pending is not None:
                 expected_term, proposal_id = pending
                 # Make sure the committed entry is still ours (not overwritten by a newer leader).
                 if expected_term == entry.term:
-                    effects.append(
+                    ctx.emit(
                         ProposalCommittedEffect(
                             proposal_id=proposal_id,
                             index=entry.index,
@@ -1156,18 +888,18 @@ class RaftCore:
                         )
                     )
                 else:
-                    effects.append(
+                    ctx.emit(
                         RejectProposalEffect(
                             proposal_id=proposal_id,
                             reason="leadership_lost",
                             leader_id=self._leader_id,
                         )
                     )
-            pending_barrier = self._pending_read_barriers.pop(entry.index, None)
+            pending_barrier = leader.pending_read_barriers.pop(entry.index, None)
             if pending_barrier is not None:
                 expected_term, barrier_id = pending_barrier
                 if expected_term == entry.term:
-                    effects.append(
+                    ctx.emit(
                         ReadBarrierReadyEffect(
                             barrier_id=barrier_id,
                             index=entry.index,
@@ -1175,18 +907,18 @@ class RaftCore:
                         )
                     )
                 else:
-                    effects.append(
+                    ctx.emit(
                         RejectReadBarrierEffect(
                             barrier_id=barrier_id,
                             reason="leadership_lost",
                             leader_id=self._leader_id,
                         )
                     )
-            pending_cfg = self._pending_config_changes.pop(entry.index, None)
+            pending_cfg = leader.pending_config_changes.pop(entry.index, None)
             if pending_cfg is not None:
                 expected_term, change_id, voters = pending_cfg
                 if expected_term == entry.term:
-                    effects.append(
+                    ctx.emit(
                         ConfigChangeCommittedEffect(
                             change_id=change_id,
                             index=entry.index,
@@ -1195,7 +927,7 @@ class RaftCore:
                         )
                     )
                 else:
-                    effects.append(
+                    ctx.emit(
                         RejectConfigChangeEffect(
                             change_id=change_id,
                             reason="leadership_lost",
@@ -1203,13 +935,10 @@ class RaftCore:
                         )
                     )
 
-    def _handle_read_barrier(
-        self,
-        event: ReadBarrierEvent,
-        effects: list[RaftEffect],
-    ) -> None:
-        if self._role is not Role.LEADER:
-            effects.append(
+    def _handle_read_barrier(self, event: ReadBarrierEvent, ctx: _StepContext) -> None:
+        leader = self._leader
+        if self._role is not Role.LEADER or leader is None:
+            ctx.emit(
                 RejectReadBarrierEffect(
                     barrier_id=event.barrier_id,
                     reason="not_leader",
@@ -1219,54 +948,62 @@ class RaftCore:
             return
 
         if self._config.use_read_index:
+            pending_total = len(leader.read_index_waiting_commit) + len(leader.read_index_pending)
+            if pending_total >= self._config.max_pending_read_index:
+                ctx.emit(
+                    RejectReadBarrierEffect(
+                        barrier_id=event.barrier_id,
+                        reason="leadership_lost",
+                        leader_id=self._node_id,
+                    )
+                )
+                return
             # Dissertation §6.4: a brand-new leader must commit at least one entry in its own
             # term before serving reads, so its commit_index definitely includes all old writes.
-            if not self._committed_in_current_term:
-                self._read_index_waiting_commit.append(event.barrier_id)
+            if not leader.committed_in_current_term:
+                leader.read_index_waiting_commit.append(event.barrier_id)
                 return
-            self._start_read_index_round(event.barrier_id, effects)
+            self._start_read_index_round(event.barrier_id, ctx)
             return
 
         # Fallback when use_read_index=False: append and commit a dummy NOOP entry to prove
         # leadership (simpler, but writes one extra record to disk per read).
         entry = LogEntry(
-            index=self._last_log_index() + 1,
+            index=self._log_state.last_index + 1,
             term=self._current_term,
             kind=EntryKind.NOOP,
         )
-        self._log.append(entry)
-        self._pending_read_barriers[entry.index] = (entry.term, event.barrier_id)
-        effects.insert(0, PersistEffect(entries=(entry,)))
+        self._log_state.append(entry)
+        leader.pending_read_barriers[entry.index] = (entry.term, event.barrier_id)
+        ctx.record_entries((entry,))
 
-        if self._quorum() == 1:
-            self._maybe_advance_commit_index(effects)
+        # Single-node cluster (we are the sole voter): commit locally without sending RPCs.
+        if self._quorum() == 1 and self._node_id in self._voters:
+            self._maybe_advance_commit_index(ctx)
             return
-        self._send_append_entries_to_all(effects)
+        self._send_append_entries_to_all(ctx)
 
-    def _handle_client_proposal(
-        self,
-        event: ClientProposalEvent,
-        effects: list[RaftEffect],
-    ) -> None:
+    def _handle_client_proposal(self, event: ClientProposalEvent, ctx: _StepContext) -> None:
         self._handle_client_proposal_batch(
             ClientProposalBatchEvent(
                 now_ms=event.now_ms,
                 proposals=((event.proposal_id, event.command),),
             ),
-            effects,
+            ctx,
         )
 
     def _handle_client_proposal_batch(
         self,
         event: ClientProposalBatchEvent,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
     ) -> None:
         """Append, persist, and replicate a batch of client proposals in one disk flush & RPC."""
         if not event.proposals:
             return
-        if self._role is not Role.LEADER:
+        leader = self._leader
+        if self._role is not Role.LEADER or leader is None:
             for proposal_id, _ in event.proposals:
-                effects.append(
+                ctx.emit(
                     RejectProposalEffect(
                         proposal_id=proposal_id,
                         reason="not_leader",
@@ -1276,7 +1013,7 @@ class RaftCore:
             return
 
         new_entries: list[LogEntry] = []
-        next_idx = self._last_log_index() + 1
+        next_idx = self._log_state.last_index + 1
         for proposal_id, command in event.proposals:
             entry = LogEntry(
                 index=next_idx,
@@ -1284,33 +1021,29 @@ class RaftCore:
                 kind=EntryKind.COMMAND,
                 command=command,
             )
-            self._log.append(entry)
-            self._pending_proposals[entry.index] = (entry.term, proposal_id)
+            self._log_state.append(entry)
+            leader.pending_proposals[entry.index] = (entry.term, proposal_id)
             new_entries.append(entry)
             next_idx += 1
 
-        # One atomic PersistEffect for the entire batch -> one WAL write + one fsync.
-        effects.insert(0, PersistEffect(entries=tuple(new_entries)))
+        ctx.record_entries(new_entries)
 
-        if self._quorum() == 1:
-            self._maybe_advance_commit_index(effects)
+        # Single-node cluster (we are the sole voter): commit locally without sending RPCs.
+        if self._quorum() == 1 and self._node_id in self._voters:
+            self._maybe_advance_commit_index(ctx)
             return
-        self._send_append_entries_to_all(effects)
+        self._send_append_entries_to_all(ctx)
 
-    def _handle_take_snapshot(
-        self,
-        event: TakeSnapshotEvent,
-        effects: list[RaftEffect],
-    ) -> None:
+    def _handle_take_snapshot(self, event: TakeSnapshotEvent, ctx: _StepContext) -> None:
         """Drop all log entries up through last_included_index and replace them with a snapshot."""
         idx = event.last_included_index
-        if idx <= self._snapshot_index():
+        if idx <= self._log_state.snapshot_index:
             return
         if idx > self._last_applied:
             raise ValueError(f"Cannot snapshot beyond last_applied: {idx} > {self._last_applied}")
-        snap_term = self._term_at(idx)
-        # Save the voter list that was active at ``idx`` inside the snapshot so we still know
-        # who is in the cluster after deleting older CONFIG log entries.
+        snap_term = self._log_state.term_at(idx)
+        # Save the voter list active at ``idx`` inside the snapshot so we still know cluster
+        # membership after deleting older CONFIG log entries.
         voters_at_idx = self._voters_at(idx)
         snap = Snapshot(
             last_included_index=idx,
@@ -1318,27 +1051,17 @@ class RaftCore:
             data=event.data,
             voters=voters_at_idx,
         )
-        tail = self._log[self._offset(idx) + 1 :]
-        self._log = [LogEntry(index=idx, term=snap_term, kind=EntryKind.NOOP), *tail]
-        self._snapshot = snap
-        effects.insert(0, PersistEffect(snapshot=snap))
+        self._log_state.compact(snap)
+        if self._leader is not None:
+            # Discard any stale in-flight snapshot offsets referencing the previous snapshot.
+            self._leader.snapshot_in_flight.clear()
+        ctx.record_snapshot(snap)
 
-    def _handle_config_change(
-        self,
-        event: ConfigChangeEvent,
-        effects: list[RaftEffect],
-    ) -> None:
-        """Add or remove a single voting server (Dissertation §4.1 + July 2015 Erratum).
-
-        Two safety checks keep the cluster from ever electing two leaders at once:
-          1. **Current-term commit (July 2015 Erratum)**: wait until this leader commits at
-             least one entry in its own term before changing membership.
-          2. **One change at a time (§4.1)**: refuse a new change while an earlier ``CONFIG``
-             entry is still uncommitted, so the old and new majorities always share at least
-             one overlapping voter.
-        """
-        if self._role is not Role.LEADER:
-            effects.append(
+    def _handle_config_change(self, event: ConfigChangeEvent, ctx: _StepContext) -> None:
+        """Add or remove a single voting server (Dissertation §4.1 + July 2015 Erratum)."""
+        leader = self._leader
+        if self._role is not Role.LEADER or leader is None:
+            ctx.emit(
                 RejectConfigChangeEffect(
                     change_id=event.change_id,
                     reason="not_leader",
@@ -1346,8 +1069,8 @@ class RaftCore:
                 )
             )
             return
-        if not self._committed_in_current_term:
-            effects.append(
+        if not leader.committed_in_current_term:
+            ctx.emit(
                 RejectConfigChangeEffect(
                     change_id=event.change_id,
                     reason="no_current_term_commit",
@@ -1356,7 +1079,7 @@ class RaftCore:
             )
             return
         if self._latest_config_index > self._commit_index:
-            effects.append(
+            ctx.emit(
                 RejectConfigChangeEffect(
                     change_id=event.change_id,
                     reason="config_change_in_progress",
@@ -1368,7 +1091,7 @@ class RaftCore:
         target = event.target_node_id
         if event.action == "add":
             if target in self._voters:
-                effects.append(
+                ctx.emit(
                     RejectConfigChangeEffect(
                         change_id=event.change_id,
                         reason="already_member",
@@ -1379,7 +1102,7 @@ class RaftCore:
             new_voters = tuple(sorted((*self._voters, target)))
         else:
             if target not in self._voters:
-                effects.append(
+                ctx.emit(
                     RejectConfigChangeEffect(
                         change_id=event.change_id,
                         reason="not_member",
@@ -1388,7 +1111,7 @@ class RaftCore:
                 )
                 return
             if len(self._voters) <= 1:
-                effects.append(
+                ctx.emit(
                     RejectConfigChangeEffect(
                         change_id=event.change_id,
                         reason="cannot_remove_last_member",
@@ -1399,24 +1122,33 @@ class RaftCore:
             new_voters = tuple(v for v in self._voters if v != target)
 
         entry = LogEntry(
-            index=self._last_log_index() + 1,
+            index=self._log_state.last_index + 1,
             term=self._current_term,
             kind=EntryKind.CONFIG,
             command=encode_voters(new_voters),
         )
-        self._log.append(entry)
-        self._pending_config_changes[entry.index] = (entry.term, event.change_id, new_voters)
-        # Activate new_voters immediately upon log append (§4.1).
-        self._recompute_config_from_log()
-        effects.insert(0, PersistEffect(entries=(entry,)))
+        self._log_state.append(entry)
+        leader.pending_config_changes[entry.index] = (entry.term, event.change_id, new_voters)
+        # Activate new_voters immediately upon log append (§4.1), granting any newly added peer
+        # one Check-Quorum window before expecting its first reply.
+        self._apply_config(
+            new_voters,
+            entry.index,
+            grace_now_ms=event.now_ms if event.action == "add" else None,
+        )
+        # If removing a peer shrank the cluster (e.g., 2 -> 1), any in-flight ReadIndex whose
+        # existing voter acks now satisfy the smaller quorum can complete immediately.
+        self._complete_ready_read_index(ctx)
+        ctx.record_entries((entry,))
 
-        if self._maybe_advance_commit_index(effects):
-            self._send_append_entries_to_all(effects)
-            # Dissertation §4.2.2: step down immediately if we just committed our own removal.
+        if self._maybe_advance_commit_index(ctx):
+            # Notify peers of the committed removal BEFORE stepping down so they don't wait for
+            # an election timeout, and do NOT arm an election timer since we are no longer a voter.
+            self._send_append_entries_to_all(ctx)
             if self._role is Role.LEADER and self._node_id not in self._voters:
-                self._become_follower(self._current_term, leader_id=None, effects=effects)
+                self._become_follower(self._current_term, leader_id=None, ctx=ctx)
             return
-        self._send_append_entries_to_all(effects)
+        self._send_append_entries_to_all(ctx)
 
     # --- RPC handlers ---
 
@@ -1425,46 +1157,61 @@ class RaftCore:
         now_ms: int,
         sender: NodeId,
         message: RpcMessage,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
     ) -> None:
         match message:
             case RequestVoteRequest():
-                self._handle_request_vote(now_ms, sender, message, effects)
+                self._handle_request_vote(now_ms, sender, message, ctx)
             case RequestVoteResponse():
-                self._handle_request_vote_response(now_ms, sender, message, effects)
+                self._handle_request_vote_response(now_ms, sender, message, ctx)
             case AppendEntriesRequest():
-                self._handle_append_entries(now_ms, sender, message, effects)
+                self._handle_append_entries(now_ms, sender, message, ctx)
             case AppendEntriesResponse():
-                self._handle_append_entries_response(now_ms, sender, message, effects)
+                self._handle_append_entries_response(now_ms, sender, message, ctx)
             case InstallSnapshotRequest():
-                self._handle_install_snapshot(now_ms, sender, message, effects)
+                self._handle_install_snapshot(now_ms, sender, message, ctx)
             case InstallSnapshotResponse():
-                self._handle_install_snapshot_response(now_ms, sender, message, effects)
+                self._handle_install_snapshot_response(now_ms, sender, message, ctx)
+            case _:
+                assert_never(message)
 
     def _handle_request_vote(
         self,
         now_ms: int,
         sender: NodeId,
         req: RequestVoteRequest,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
     ) -> None:
         """Handle both §9.6 Pre-Vote checks and real Figure 2 RequestVote RPCs."""
+        if (
+            sender != req.candidate_id
+            or req.term < 0
+            or req.last_log_index < 0
+            or req.last_log_term < 0
+        ):
+            return
+
         if req.pre_vote:
             # Never change current_term, voted_for, or disk state on a Pre-Vote (§9.6).
             # Also say "no" if we recently heard from a healthy leader.
             if self._node_id not in self._voters or self._has_recent_leader(now_ms):
                 grant = False
             else:
+                # Pre-Vote probes (candidate.current_term + 1). If req.term == our current_term,
+                # the candidate is catching up from a lower term and would only succeed in a real
+                # election if we haven't already voted for someone else in this term.
                 term_ok = req.term > self._current_term or (
                     req.term == self._current_term
                     and (self._voted_for is None or self._voted_for == req.candidate_id)
                 )
                 grant = term_ok and self._is_log_up_to_date(req.last_log_index, req.last_log_term)
-            effects.append(
+            # Echo req.term on grants so the candidate can ignore delayed Pre-Vote grants from
+            # earlier terms; return self._current_term on rejections (candidate term unchanged).
+            ctx.emit(
                 SendRpcEffect(
                     peer_id=sender,
                     message=RequestVoteResponse(
-                        term=self._current_term,
+                        term=req.term if grant else self._current_term,
                         vote_granted=grant,
                         pre_vote=True,
                     ),
@@ -1472,8 +1219,13 @@ class RaftCore:
             )
             return
 
+        # Dissertation §4.2.3: ignore disruptive real RequestVote RPCs from removed/non-voting
+        # servers while we have a healthy leader so removed nodes cannot bump cluster terms.
+        if sender not in self._voters and self._has_recent_leader(now_ms):
+            return
+
         if req.term < self._current_term:
-            effects.append(
+            ctx.emit(
                 SendRpcEffect(
                     peer_id=sender,
                     message=RequestVoteResponse(
@@ -1485,9 +1237,9 @@ class RaftCore:
             )
             return
 
-        dirty = False
+        was_leader = self._role is Role.LEADER
         if req.term > self._current_term:
-            dirty = self._become_follower(req.term, leader_id=None, effects=effects)
+            self._become_follower(req.term, leader_id=None, ctx=ctx)
 
         can_vote = self._node_id in self._voters and (
             self._voted_for is None or self._voted_for == req.candidate_id
@@ -1498,17 +1250,16 @@ class RaftCore:
         if grant:
             if self._voted_for != req.candidate_id:
                 self._voted_for = req.candidate_id
-                dirty = True
-            # Figure 2: reset our election timer ONLY when we actually grant a vote. If we
-            # reset it on rejections too, a node with an outdated log could keep nagging us
-            # and stop us from ever starting our own election.
-            self._arm_election_timer(effects)
+                ctx.mark_hard_state_dirty()
+            # Figure 2: reset our election timer when we grant a vote.
+            self._arm_election_timer(ctx)
+        elif was_leader:
+            # A leader cancelled its election timer upon election; if it just stepped down on a
+            # higher-term RequestVote it rejected (e.g., stale candidate), it MUST re-arm its
+            # election timer or no timers remain armed and the cluster livelocks.
+            self._arm_election_timer(ctx)
 
-        if dirty:
-            # Save updated term/vote to disk BEFORE replying to the candidate.
-            effects.insert(0, PersistEffect(hard_state=self.hard_state))
-
-        effects.append(
+        ctx.emit(
             SendRpcEffect(
                 peer_id=sender,
                 message=RequestVoteResponse(
@@ -1524,42 +1275,71 @@ class RaftCore:
         now_ms: int,
         sender: NodeId,
         resp: RequestVoteResponse,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
     ) -> None:
-        if resp.term > self._current_term:
-            dirty = self._become_follower(resp.term, leader_id=None, effects=effects)
-            if dirty:
-                effects.insert(0, PersistEffect(hard_state=self.hard_state))
-            self._arm_election_timer(effects)
+        if resp.term < 0 or sender not in self._voters:
             return
 
         if resp.pre_vote:
-            if not self._pre_voting or not resp.vote_granted or sender not in self._voters:
+            # Pre-Vote replies never mutate current_term or disk state (§9.6). Verify
+            # resp.term == current_term + 1 so delayed grants from earlier terms are ignored.
+            if not self._pre_voting or not resp.vote_granted or resp.term != self._current_term + 1:
                 return
             self._pre_votes_granted.add(sender)
             if len(self._pre_votes_granted) >= self._quorum():
-                self._start_election(now_ms, effects)
+                self._start_election(now_ms, ctx)
+            return
+
+        if resp.term > self._current_term:
+            self._become_follower(resp.term, leader_id=None, ctx=ctx)
+            self._arm_election_timer(ctx)
             return
 
         if resp.term < self._current_term or self._role is not Role.CANDIDATE:
             return
-        if not resp.vote_granted or sender not in self._voters:
+        if not resp.vote_granted:
             return
 
         self._votes_granted.add(sender)
         if len(self._votes_granted) >= self._quorum():
-            self._become_leader(now_ms, effects)
+            self._become_leader(now_ms, ctx)
+
+    @staticmethod
+    def _is_valid_append_entries(sender: NodeId, req: AppendEntriesRequest) -> bool:
+        """Validate AppendEntries structural invariants before mutating term or log."""
+        if (
+            sender != req.leader_id
+            or req.term < 0
+            or req.prev_log_index < 0
+            or req.prev_log_term < 0
+            or req.leader_commit < 0
+            or req.heartbeat_ctx < 0
+        ):
+            return False
+        for offset, entry in enumerate(req.entries):
+            if entry.index != req.prev_log_index + 1 + offset or entry.term < 0:
+                return False
+            if entry.kind is EntryKind.CONFIG:
+                try:
+                    voters = decode_voters(entry.command)
+                except ValueError:
+                    return False
+                if not voters:
+                    return False
+        return True
 
     def _handle_append_entries(
         self,
         now_ms: int,
         sender: NodeId,
         req: AppendEntriesRequest,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
     ) -> None:
         """Handle leader heartbeat / log replication (Figure 2)."""
+        if not self._is_valid_append_entries(sender, req):
+            return
         if req.term < self._current_term:
-            effects.append(
+            ctx.emit(
                 SendRpcEffect(
                     peer_id=sender,
                     message=AppendEntriesResponse(term=self._current_term, success=False),
@@ -1567,22 +1347,20 @@ class RaftCore:
             )
             return
 
-        hs_dirty = self._become_follower(req.term, leader_id=req.leader_id, effects=effects)
+        self._become_follower(req.term, leader_id=req.leader_id, ctx=ctx)
         self._last_leader_contact_ms = now_ms
-        self._arm_election_timer(effects)
+        self._arm_election_timer(ctx)
 
         # If a delayed message starts earlier than our local snapshot, skip any entries we
         # already compacted away (or reply right away if the whole batch is already inside it).
         prev_log_index = req.prev_log_index
         prev_log_term = req.prev_log_term
         entries = req.entries
-        snap_idx = self._snapshot_index()
+        snap_idx = self._log_state.snapshot_index
         if prev_log_index < snap_idx:
             last_in_req = prev_log_index + len(entries)
             if last_in_req <= snap_idx:
-                if hs_dirty:
-                    effects.insert(0, PersistEffect(hard_state=self.hard_state))
-                effects.append(
+                ctx.emit(
                     SendRpcEffect(
                         peer_id=sender,
                         message=AppendEntriesResponse(
@@ -1600,20 +1378,16 @@ class RaftCore:
             entries = entries[skip:]
 
         # Check that our log matches the leader at prev_log_index (Figure 2 #2).
-        # When it doesn't match, include a hint so the leader can jump back quickly instead of
-        # stepping backwards one entry per round-trip (Students' Guide):
         # Case A: our log is too short -> tell the leader the next index we actually need.
-        if prev_log_index > self._last_log_index():
-            if hs_dirty:
-                effects.insert(0, PersistEffect(hard_state=self.hard_state))
-            effects.append(
+        if prev_log_index > self._log_state.last_index:
+            ctx.emit(
                 SendRpcEffect(
                     peer_id=sender,
                     message=AppendEntriesResponse(
                         term=self._current_term,
                         success=False,
                         conflict_term=None,
-                        conflict_index=self._last_log_index() + 1,
+                        conflict_index=self._log_state.last_index + 1,
                         heartbeat_ctx=req.heartbeat_ctx,
                     ),
                 )
@@ -1622,15 +1396,13 @@ class RaftCore:
 
         # Case B: we have an entry at prev_log_index, but from a different term -> tell the
         # leader that conflicting term and the first index where it starts in our log.
-        if self._term_at(prev_log_index) != prev_log_term:
-            conflict_term = self._term_at(prev_log_index)
+        if self._log_state.term_at(prev_log_index) != prev_log_term:
+            conflict_term = self._log_state.term_at(prev_log_index)
             first_idx = prev_log_index
             min_idx = snap_idx + 1
-            while first_idx > min_idx and self._term_at(first_idx - 1) == conflict_term:
+            while first_idx > min_idx and self._log_state.term_at(first_idx - 1) == conflict_term:
                 first_idx -= 1
-            if hs_dirty:
-                effects.insert(0, PersistEffect(hard_state=self.hard_state))
-            effects.append(
+            ctx.emit(
                 SendRpcEffect(
                     peer_id=sender,
                     message=AppendEntriesResponse(
@@ -1653,29 +1425,44 @@ class RaftCore:
         entries_to_append: tuple[LogEntry, ...] = ()
         for offset, entry in enumerate(entries):
             idx = prev_log_index + 1 + offset
-            if idx <= self._last_log_index():
-                if self._term_at(idx) != entry.term:
+            if idx <= self._log_state.last_index:
+                if self._log_state.term_at(idx) != entry.term:
+                    if idx <= self._commit_index:
+                        # Raft Safety invariant: committed entries can NEVER be overwritten.
+                        # Refuse to truncate below commit_index on a corrupt/forged RPC.
+                        logging.getLogger(__name__).warning(
+                            "Node %s refusing to truncate committed entry at index %d (commit=%d)",
+                            self._node_id,
+                            idx,
+                            self._commit_index,
+                        )
+                        return
                     truncate_from = idx
-                    del self._log[self._offset(idx) :]
+                    self._log_state.truncate_from(idx)
                     entries_to_append = entries[offset:]
-                    self._log.extend(entries_to_append)
+                    self._log_state.extend(entries_to_append)
                     break
             else:
                 entries_to_append = entries[offset:]
-                self._log.extend(entries_to_append)
+                self._log_state.extend(entries_to_append)
                 break
 
-        if hs_dirty or truncate_from is not None or entries_to_append:
-            if truncate_from is not None or entries_to_append:
-                self._recompute_config_from_log()
-            effects.insert(
-                0,
-                PersistEffect(
-                    hard_state=self.hard_state if hs_dirty else None,
-                    truncate_from=truncate_from,
-                    entries=entries_to_append,
-                ),
-            )
+        if truncate_from is not None:
+            ctx.record_truncate(truncate_from)
+        if entries_to_append:
+            ctx.record_entries(entries_to_append)
+
+        # Avoid O(N) full-log config scan on normal command appends: only rescan if truncation
+        # wiped the latest CONFIG entry, otherwise apply any appended CONFIG entries directly.
+        if truncate_from is not None and truncate_from <= self._latest_config_index:
+            self._recompute_config_from_log()
+        elif entries_to_append:
+            last_cfg: LogEntry | None = None
+            for entry in entries_to_append:
+                if entry.kind is EntryKind.CONFIG:
+                    last_cfg = entry
+            if last_cfg is not None:
+                self._apply_config(decode_voters(last_cfg.command), last_cfg.index)
 
         # Figure 2 #5: only advance commit_index up to last_new_index (the end of what THIS
         # message verified), never past it — extra entries further down our log might still be
@@ -1685,9 +1472,9 @@ class RaftCore:
             target_commit = min(req.leader_commit, last_new_index)
             if target_commit > self._commit_index:
                 self._commit_index = target_commit
-                self._apply_committed(effects)
+                self._apply_committed(ctx)
 
-        effects.append(
+        ctx.emit(
             SendRpcEffect(
                 peer_id=sender,
                 message=AppendEntriesResponse(
@@ -1704,104 +1491,110 @@ class RaftCore:
         now_ms: int,
         sender: NodeId,
         resp: AppendEntriesResponse,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
     ) -> None:
         """Handle a follower's reply: advance commit_index on success, or step back on mismatch."""
+        if resp.term < 0 or sender not in self._voters:
+            return
         if resp.term > self._current_term:
-            dirty = self._become_follower(resp.term, leader_id=None, effects=effects)
-            if dirty:
-                effects.insert(0, PersistEffect(hard_state=self.hard_state))
-            self._arm_election_timer(effects)
+            self._become_follower(resp.term, leader_id=None, ctx=ctx)
+            self._arm_election_timer(ctx)
             return
 
-        if resp.term < self._current_term or self._role is not Role.LEADER:
+        leader = self._leader
+        if resp.term < self._current_term or self._role is not Role.LEADER or leader is None:
             return
-        if sender not in self._next_index:
+        if sender not in leader.next_index:
             return
 
         # Any reply in our current term from a voting peer — even a log-mismatch rejection —
         # proves that peer still accepts us as leader, so it counts for Check-Quorum & ReadIndex.
-        self._peer_last_ack_ms[sender] = now_ms
+        leader.peer_last_ack_ms[sender] = now_ms
 
         if resp.success:
             # Peer confirmed it matches our log -> safe to enable pipelining for future writes.
-            self._peer_probing[sender] = False
-            inflight = self._inflight.get(sender)
+            leader.peer_probing[sender] = False
+            inflight = leader.inflight.get(sender)
             if inflight:
                 while inflight and inflight[0] <= resp.match_index:
                     inflight.popleft()
 
             notified: set[NodeId] = set()
             # Only move match_index forward so an out-of-order older reply never pulls it back.
-            if resp.match_index > self._match_index[sender]:
-                self._match_index[sender] = min(resp.match_index, self._last_log_index())
-                self._next_index[sender] = max(
-                    self._next_index[sender],
-                    self._match_index[sender] + 1,
+            if resp.match_index > leader.match_index[sender]:
+                leader.match_index[sender] = min(resp.match_index, self._log_state.last_index)
+                leader.next_index[sender] = max(
+                    leader.next_index[sender],
+                    leader.match_index[sender] + 1,
                 )
-                if self._maybe_advance_commit_index(effects):
-                    notified = self._notify_commit_to_peers(effects)
-                    # Dissertation §4.2.2: step down once our own removal has committed.
+                if self._maybe_advance_commit_index(ctx):
+                    notified = self._notify_commit_to_peers(ctx)
+                    # Notify peers of the committed removal BEFORE stepping down so they don't
+                    # wait for a timeout, and do NOT arm an election timer (no longer a voter).
                     if self._role is Role.LEADER and self._node_id not in self._voters:
-                        self._become_follower(self._current_term, leader_id=None, effects=effects)
+                        self._become_follower(self._current_term, leader_id=None, ctx=ctx)
                         return
 
             # If this peer still has unsent entries waiting (e.g. its in-flight window just
             # opened up or it just exited probe mode), or its pipeline just drained while
             # commit_index moved ahead of what we last sent it, send the follow-up right away.
             if sender not in notified and (
-                self._next_index[sender] <= self._last_log_index()
+                leader.next_index[sender] <= self._log_state.last_index
                 or (
-                    not self._inflight.get(sender)
-                    and self._peer_commit_sent.get(sender, 0) < self._commit_index
+                    not leader.inflight.get(sender)
+                    and leader.peer_commit_sent.get(sender, 0) < self._commit_index
                 )
             ):
-                self._send_append_entries(sender, effects)
+                self._send_append_entries(sender, ctx)
 
-            self._record_read_index_ack(sender, resp.heartbeat_ctx, effects)
+            self._record_read_index_ack(sender, resp.heartbeat_ctx, ctx)
             return
 
         # Log mismatch still confirms we are leader in this term for ReadIndex (§6.4).
-        self._record_read_index_ack(sender, resp.heartbeat_ctx, effects)
+        self._record_read_index_ack(sender, resp.heartbeat_ctx, ctx)
 
-        # Fast backtracking (Students' Guide): jump next_index back using the follower's hint:
-        #   1. Follower reported a conflicting term: if we also have that term, jump right
-        #      after our last entry of it; otherwise skip that whole term to conflict_index.
-        #   2. Follower's log was simply shorter: jump directly to conflict_index (its len + 1).
-        #   3. No hints provided: fall back to stepping back by 1.
+        # Fast backtracking (Students' Guide): jump next_index back using the follower's hint.
         if resp.conflict_term is not None and resp.conflict_index is not None:
-            last_with_term: LogIndex | None = None
-            for idx in range(self._last_log_index(), self._snapshot_index(), -1):
-                if self._term_at(idx) == resp.conflict_term:
-                    last_with_term = idx
-                    break
+            last_with_term = self._log_state.last_index_with_term(resp.conflict_term)
             new_next = last_with_term + 1 if last_with_term is not None else resp.conflict_index
         elif resp.conflict_index is not None:
             new_next = resp.conflict_index
         else:
-            new_next = self._next_index[sender] - 1
+            new_next = leader.next_index[sender] - 1
 
         # Never step back past entries the follower already confirmed (match_index + 1).
-        new_next = max(self._match_index[sender] + 1, min(new_next, self._last_log_index() + 1))
-        if new_next < self._next_index[sender]:
+        new_next = max(
+            leader.match_index[sender] + 1,
+            min(new_next, self._log_state.last_index + 1),
+        )
+        if new_next < leader.next_index[sender]:
             # Switch back to probe mode and clear stale in-flight tracking while backtracking.
-            self._peer_probing[sender] = True
-            inflight = self._inflight.get(sender)
+            leader.peer_probing[sender] = True
+            inflight = leader.inflight.get(sender)
             if inflight is not None:
                 inflight.clear()
-            self._next_index[sender] = new_next
-            self._send_append_entries(sender, effects)
+            leader.next_index[sender] = new_next
+            self._send_append_entries(sender, ctx)
 
     def _handle_install_snapshot(
         self,
         now_ms: int,
         sender: NodeId,
         req: InstallSnapshotRequest,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
     ) -> None:
         """Receive a snapshot from the leader (possibly in chunks) and catch up (Figure 13)."""
+        if (
+            sender != req.leader_id
+            or req.term < 0
+            or req.last_included_index < 0
+            or req.last_included_term < 0
+            or req.offset < 0
+            or any(not v for v in req.voters)
+        ):
+            return
         if req.term < self._current_term:
-            effects.append(
+            ctx.emit(
                 SendRpcEffect(
                     peer_id=sender,
                     message=InstallSnapshotResponse(term=self._current_term, last_included_index=0),
@@ -1809,24 +1602,18 @@ class RaftCore:
             )
             return
 
-        hs_dirty = self._become_follower(req.term, leader_id=req.leader_id, effects=effects)
+        self._become_follower(req.term, leader_id=req.leader_id, ctx=ctx)
         self._last_leader_contact_ms = now_ms
-        self._arm_election_timer(effects)
+        self._arm_election_timer(ctx)
 
-        # Figure 13 #2-#5: reassemble chunked snapshot bytes. offset == 0 starts a fresh buffer;
-        # follow-up chunks must belong to the same snapshot and arrive right where the last ended.
-        meta = (req.last_included_index, req.last_included_term)
-        if req.offset == 0:
-            self._incoming_snapshot_meta = meta
-            self._incoming_snapshot_buf = bytearray(req.data)
-        elif self._incoming_snapshot_meta == meta and req.offset == len(
-            self._incoming_snapshot_buf
+        # Figure 13 #2-#5: reassemble chunked snapshot bytes within max_snapshot_bytes.
+        if not self._snapshot_rx.append_chunk(
+            last_included_index=req.last_included_index,
+            last_included_term=req.last_included_term,
+            offset=req.offset,
+            data=req.data,
         ):
-            self._incoming_snapshot_buf.extend(req.data)
-        else:
-            if hs_dirty:
-                effects.insert(0, PersistEffect(hard_state=self.hard_state))
-            effects.append(
+            ctx.emit(
                 SendRpcEffect(
                     peer_id=sender,
                     message=InstallSnapshotResponse(term=self._current_term, last_included_index=0),
@@ -1835,31 +1622,29 @@ class RaftCore:
             return
 
         if not req.done:
-            if hs_dirty:
-                effects.insert(0, PersistEffect(hard_state=self.hard_state))
-            effects.append(
-                SendRpcEffect(
-                    peer_id=sender,
-                    message=InstallSnapshotResponse(term=self._current_term, last_included_index=0),
-                )
-            )
-            return
-
-        full_data = bytes(self._incoming_snapshot_buf)
-        self._incoming_snapshot_meta = None
-        self._incoming_snapshot_buf = bytearray()
-
-        # Ignore an older snapshot if we have already committed at or past its index (a late
-        # network message must never roll our app state backwards).
-        if req.last_included_index <= self._commit_index:
-            if hs_dirty:
-                effects.insert(0, PersistEffect(hard_state=self.hard_state))
-            effects.append(
+            ctx.emit(
                 SendRpcEffect(
                     peer_id=sender,
                     message=InstallSnapshotResponse(
                         term=self._current_term,
-                        last_included_index=max(self._snapshot_index(), self._commit_index),
+                        last_included_index=0,
+                        next_offset=len(self._snapshot_rx.buf),
+                    ),
+                )
+            )
+            return
+
+        full_data = self._snapshot_rx.finish()
+
+        # Ignore an older snapshot if we have already committed at or past its index (a late
+        # network message must never roll our app state backwards).
+        if req.last_included_index <= self._commit_index:
+            ctx.emit(
+                SendRpcEffect(
+                    peer_id=sender,
+                    message=InstallSnapshotResponse(
+                        term=self._current_term,
+                        last_included_index=max(self._log_state.snapshot_index, self._commit_index),
                     ),
                 )
             )
@@ -1869,43 +1654,21 @@ class RaftCore:
             last_included_index=req.last_included_index,
             last_included_term=req.last_included_term,
             data=full_data,
-            voters=req.voters,
+            voters=tuple(sorted(set(req.voters))),
         )
 
-        # Figure 13 #6 vs #7: if our log already matches the snapshot's last entry (same index
-        # and term), keep any newer log entries after it; otherwise throw away our whole log.
-        if (
-            self._snapshot_index() <= snap.last_included_index <= self._last_log_index()
-            and self._term_at(snap.last_included_index) == snap.last_included_term
-        ):
-            tail = self._log[self._offset(snap.last_included_index) + 1 :]
-        else:
-            tail = []
-
-        self._log = [
-            LogEntry(
-                index=snap.last_included_index,
-                term=snap.last_included_term,
-                kind=EntryKind.NOOP,
-            ),
-            *tail,
-        ]
-        self._snapshot = snap
+        # Figure 13 #6 vs #7: if our log matches the snapshot's last entry, retain any newer
+        # suffix; on mismatch, pass truncate_from=1 so durable storage discards ALL conflicting
+        # pre- and post-snapshot entries (including in segmented WALs).
+        kept_tail = self._log_state.install_snapshot(snap)
         self._commit_index = snap.last_included_index
         self._last_applied = snap.last_included_index
         self._last_applied_command_index = snap.last_included_index
         self._recompute_config_from_log()
 
-        # Save the snapshot to disk BEFORE loading it into the app or replying to the leader.
-        effects.insert(
-            0,
-            PersistEffect(
-                hard_state=self.hard_state if hs_dirty else None,
-                snapshot=snap,
-            ),
-        )
-        effects.append(InstallSnapshotEffect(snapshot=snap))
-        effects.append(
+        ctx.record_snapshot(snap, truncate_from=None if kept_tail else 1)
+        ctx.emit(InstallSnapshotEffect(snapshot=snap))
+        ctx.emit(
             SendRpcEffect(
                 peer_id=sender,
                 message=InstallSnapshotResponse(
@@ -1920,32 +1683,55 @@ class RaftCore:
         now_ms: int,
         sender: NodeId,
         resp: InstallSnapshotResponse,
-        effects: list[RaftEffect],
+        ctx: _StepContext,
     ) -> None:
-        """Update peer progress after it installs our snapshot, then send any newer log entries."""
+        """Advance chunked snapshot transfer or resume AppendEntries after installation."""
+        if resp.term < 0 or sender not in self._voters:
+            return
         if resp.term > self._current_term:
-            dirty = self._become_follower(resp.term, leader_id=None, effects=effects)
-            if dirty:
-                effects.insert(0, PersistEffect(hard_state=self.hard_state))
-            self._arm_election_timer(effects)
+            self._become_follower(resp.term, leader_id=None, ctx=ctx)
+            self._arm_election_timer(ctx)
             return
 
-        if resp.term < self._current_term or self._role is not Role.LEADER:
+        leader = self._leader
+        if resp.term < self._current_term or self._role is not Role.LEADER or leader is None:
             return
-        if sender not in self._next_index:
+        if sender not in leader.next_index:
             return
 
-        self._peer_last_ack_ms[sender] = now_ms
+        leader.peer_last_ack_ms[sender] = now_ms
 
-        if resp.last_included_index > self._match_index[sender]:
-            self._peer_probing[sender] = False
-            inflight = self._inflight.get(sender)
+        if resp.last_included_index == 0:
+            snap = self._log_state.snapshot
+            if resp.next_offset is None:
+                # Follower rejected chunk (out-of-order, restarted, or oversized): clear
+                # in-flight tracking so the next heartbeat restarts cleanly from offset 0.
+                leader.snapshot_in_flight.pop(sender, None)
+                return
+            # Non-final chunk ack: advance offset only if strictly ahead of what we last sent
+            # for the current snapshot, preventing duplicate acks from skipping chunks.
+            if snap is not None and leader.next_index[sender] <= self._log_state.snapshot_index:
+                in_flight = leader.snapshot_in_flight.get(sender)
+                if (
+                    in_flight is not None
+                    and in_flight[0] == snap.last_included_index
+                    and resp.next_offset > in_flight[1]
+                    and resp.next_offset < len(snap.data)
+                ):
+                    leader.snapshot_in_flight[sender] = (snap.last_included_index, resp.next_offset)
+                    self._send_snapshot_chunk(sender, ctx, force_resend=True)
+            return
+
+        leader.snapshot_in_flight.pop(sender, None)
+        if resp.last_included_index > leader.match_index[sender]:
+            leader.peer_probing[sender] = False
+            inflight = leader.inflight.get(sender)
             if inflight is not None:
                 inflight.clear()
-            self._match_index[sender] = min(resp.last_included_index, self._last_log_index())
-            self._next_index[sender] = max(
-                self._next_index[sender],
-                self._match_index[sender] + 1,
+            leader.match_index[sender] = min(resp.last_included_index, self._log_state.last_index)
+            leader.next_index[sender] = max(
+                leader.next_index[sender],
+                leader.match_index[sender] + 1,
             )
-            if self._next_index[sender] <= self._last_log_index():
-                self._send_append_entries(sender, effects)
+            if leader.next_index[sender] <= self._log_state.last_index:
+                self._send_append_entries(sender, ctx)

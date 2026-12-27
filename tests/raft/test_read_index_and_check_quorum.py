@@ -69,8 +69,11 @@ def test_read_index_ignores_stale_ctx_and_accepts_log_mismatch_ack() -> None:
         config=RaftConfig(pre_vote=False, use_read_index=True, append_noop_on_election=True),
         rng=random.Random(1),
     )
-    core.step(StartEvent(now_ms=0))
-    core.step(ElectionTimeoutEvent(now_ms=200, timer_id=core._election_timer_id))
+    from raft import ResetElectionTimerEffect
+
+    start_eff = core.step(StartEvent(now_ms=0))
+    timer_id = next(e.timer_id for e in start_eff if isinstance(e, ResetElectionTimerEffect))
+    core.step(ElectionTimeoutEvent(now_ms=200, timer_id=timer_id))
     core.step(
         RpcReceivedEvent(
             now_ms=205,

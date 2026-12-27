@@ -487,16 +487,26 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
     assert resp_bad == InstallSnapshotResponse(term=5, last_included_index=0)
 
     # 7. Leader steps down on higher-term InstallSnapshotResponse and ignores stale-term reply
+    from raft import ElectionTimeoutEvent, RequestVoteResponse, ResetElectionTimerEffect, StartEvent
+
     leader = RaftCore(
         "n1",
         ["n2", "n3"],
         config=RaftConfig(pre_vote=False),
-        persisted=PersistedState(HardState(current_term=3), ()),
+        persisted=PersistedState(HardState(current_term=2), ()),
     )
-    leader._role = Role.LEADER
-    leader._leader_id = "n1"
-    leader._next_index = {"n2": 1, "n3": 1}
-    leader._match_index = {"n2": 0, "n3": 0}
+    s_eff = leader.step(StartEvent(now_ms=0))
+    t_id = next(e.timer_id for e in s_eff if isinstance(e, ResetElectionTimerEffect))
+    leader.step(ElectionTimeoutEvent(now_ms=200, timer_id=t_id))
+    leader.step(
+        RpcReceivedEvent(
+            now_ms=205,
+            sender="n2",
+            message=RequestVoteResponse(term=3, vote_granted=True, pre_vote=False),
+        )
+    )
+    assert leader.role is Role.LEADER
+    assert leader.current_term == 3
     assert (
         leader.step(
             RpcReceivedEvent(
@@ -514,7 +524,7 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
             message=InstallSnapshotResponse(term=6, last_included_index=0),
         )
     )
-    assert leader.role is Role.FOLLOWER
+    assert leader.status().role is Role.FOLLOWER
     assert leader.current_term == 6
     assert isinstance(eff_stepdown[0], PersistEffect)
 
@@ -651,3 +661,90 @@ async def test_e2e_kv_auto_compaction_and_install_snapshot_catch_up(tmp_path: Pa
             await t.stop()
         for s in storages.values():
             await s.close()
+
+
+async def test_figure_13_rule_7_truncates_conflicting_suffix_on_disk(tmp_path: Path) -> None:
+    """R1-PROTO-1: InstallSnapshot with conflicting log must truncate suffix on disk too."""
+    from raft import (
+        AppendEntriesRequest,
+        PersistEffect,
+        RaftCore,
+        RpcReceivedEvent,
+        SegmentedWalStorage,
+    )
+
+    for backend_name in ("file", "segmented"):
+        bdir = tmp_path / backend_name
+        storage = (
+            FileWalStorage(bdir, fsync=False)
+            if backend_name == "file"
+            else SegmentedWalStorage(bdir, max_segment_bytes=256, fsync=False)
+        )
+        try:
+            persisted = await storage.load()
+            # Pre-populate follower with conflicting uncommitted entries 1..5 in term 1.
+            conflict_entries = tuple(_cmd(i, 1, f"old-{i}".encode()) for i in range(1, 6))
+            await storage.persist(hard_state=HardState(1, "n1"), entries=conflict_entries)
+            persisted = await storage.load()
+            core = RaftCore("n2", ["n1", "n3"], persisted=persisted)
+
+            # Leader in term 3 sends InstallSnapshot at (index=3, term=3) -> conflicts with (3, 1).
+            snap_req = InstallSnapshotRequest(
+                term=3,
+                leader_id="n1",
+                last_included_index=3,
+                last_included_term=3,
+                offset=0,
+                data=b"snap-3",
+                done=True,
+                voters=("n1", "n2", "n3"),
+            )
+            effects = core.step(RpcReceivedEvent(now_ms=10, sender="n1", message=snap_req))
+            persist_effs = [e for e in effects if isinstance(e, PersistEffect)]
+            assert len(persist_effs) == 1
+            assert persist_effs[0].truncate_from == 1
+            await storage.persist(
+                hard_state=persist_effs[0].hard_state,
+                truncate_from=persist_effs[0].truncate_from,
+                entries=persist_effs[0].entries,
+                snapshot=persist_effs[0].snapshot,
+            )
+
+            # Leader follows up with AppendEntries for entry 4 in term 3.
+            ae_req = AppendEntriesRequest(
+                term=3,
+                leader_id="n1",
+                prev_log_index=3,
+                prev_log_term=3,
+                entries=(_cmd(4, 3, b"new-4"),),
+                leader_commit=4,
+            )
+            ae_effects = core.step(RpcReceivedEvent(now_ms=20, sender="n1", message=ae_req))
+            for eff in ae_effects:
+                if isinstance(eff, PersistEffect):
+                    await storage.persist(
+                        hard_state=eff.hard_state,
+                        truncate_from=eff.truncate_from,
+                        entries=eff.entries,
+                        snapshot=eff.snapshot,
+                    )
+        finally:
+            await storage.close()
+
+        # Restart from disk: MUST load cleanly without non-contiguous ValueError or term regression!
+        storage2 = (
+            FileWalStorage(bdir, fsync=False)
+            if backend_name == "file"
+            else SegmentedWalStorage(bdir, max_segment_bytes=256, fsync=False)
+        )
+        try:
+            reloaded = await storage2.load()
+            assert reloaded.snapshot is not None
+            assert reloaded.snapshot.last_included_index == 3
+            assert [e.index for e in reloaded.entries] == [4]
+            assert reloaded.entries[0].term == 3
+            restarted = RaftCore("n2", ["n1", "n3"], persisted=reloaded)
+            assert restarted.status().last_log_index == 4
+            assert restarted.status().last_log_term == 3
+        finally:
+            await storage2.close()

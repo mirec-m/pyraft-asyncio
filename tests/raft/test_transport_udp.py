@@ -129,13 +129,21 @@ async def test_udp_drops_corrupt_packets_and_evicts_stale_fragments() -> None:
         raw_sock.sendto(struct.pack(">2sIHHI", b"RU", 2, 0, 1, 0xDEADBEEF) + b"{}", dest)
         raw_sock.sendto(struct.pack(">2sIHHI", b"RU", 3, 5, 2, 0) + b"{}", dest)
 
-        # Send 3 incomplete multi-part messages (missing part 1 of 2) to exercise eviction.
+        # Send 3 incomplete multi-part messages (missing part 1 of 2) to exercise capacity eviction.
         for mid in (10, 11, 12):
             part = b"partial-payload"
-            crc = zlib.crc32(part) & 0xFFFFFFFF
+            crc = zlib.crc32(part)
             raw_sock.sendto(struct.pack(">2sIHHI", b"RU", mid, 0, 2, crc) + part, dest)
 
         await asyncio.sleep(0.08)
+
+        # Send a new multi-part fragment after TTL expiry -> stale entries 11 & 12 must evict,
+        # leaving only the newly arrived incomplete message (inflight_reassemblies == 1).
+        fresh_part = b"fresh-partial"
+        raw_sock.sendto(
+            struct.pack(">2sIHHI", b"RU", 99, 0, 2, zlib.crc32(fresh_part)) + fresh_part,
+            dest,
+        )
 
         # Now send a valid RPC -> receiver must still be healthy and bounded.
         valid_msg = AppendEntriesRequest(
@@ -149,7 +157,7 @@ async def test_udp_drops_corrupt_packets_and_evicts_stale_fragments() -> None:
         t_send.send("n2", valid_msg)
         await asyncio.wait_for(got_valid.wait(), timeout=2.0)
         assert received == [("n1", valid_msg)]
-        assert len(t_recv._reassembly) <= 2
+        assert t_recv.inflight_reassemblies == 1
 
         # Unknown peer & oversized payload increment dropped_count without raising.
         before_drops = t_send.dropped_count

@@ -17,7 +17,6 @@ from raft import (
     PersistedState,
     RaftConfig,
     RaftNode,
-    Role,
     SegmentedWalStorage,
     Snapshot,
     WalCorruptionError,
@@ -191,27 +190,86 @@ async def test_segmented_wal_active_torn_tail_vs_sealed_corruption(tmp_path: Pat
 
 
 async def test_segmented_wal_mid_compaction_crash_recovery(tmp_path: Path) -> None:
-    """If crash occurs after snapshot.dat lands but before old segments unlink, load recovers."""
-    wal = SegmentedWalStorage(tmp_path, max_segment_bytes=200, fsync=False)
+    """Mid-compaction crash recovery keeps matching suffixes and discards conflicting suffixes."""
+    # Case 1: Matching suffix (entry 2 has term 3 == snapshot term 3) -> entry 3 is preserved.
+    match_dir = tmp_path / "matching"
+    wal = SegmentedWalStorage(match_dir, max_segment_bytes=200, fsync=False)
     await wal.load()
     await wal.persist(
-        hard_state=HardState(1, "n1"),
-        entries=(_cmd(1, 1, b"a" * 60), _cmd(2, 1, b"b" * 60), _cmd(3, 1, b"c" * 60)),
+        hard_state=HardState(3, "n1"),
+        entries=(_cmd(1, 1, b"a" * 60), _cmd(2, 3, b"b" * 60), _cmd(3, 3, b"c" * 60)),
     )
     await wal.close()
 
-    # Simulate crash right after Step 1 (snapshot.dat replaced with newer term/index).
     snap = Snapshot(last_included_index=2, last_included_term=3, data=b"snap-2")
-    (tmp_path / "snapshot.dat").write_bytes(_encode_snapshot(snap))
+    (match_dir / "snapshot.dat").write_bytes(_encode_snapshot(snap))
 
-    wal2 = SegmentedWalStorage(tmp_path, max_segment_bytes=200, fsync=False)
+    wal2 = SegmentedWalStorage(match_dir, max_segment_bytes=200, fsync=False)
     try:
         loaded = await wal2.load()
         assert loaded.snapshot == snap
-        assert loaded.hard_state == HardState(current_term=3, voted_for=None)
+        assert loaded.hard_state == HardState(current_term=3, voted_for="n1")
         assert [e.index for e in loaded.entries] == [3]
     finally:
         await wal2.close()
+
+    # Case 2: Conflicting suffix (Figure 13 #7 crash: entry 2 had term 1 != snapshot term 3)
+    # -> conflicting entry 3 MUST be discarded so last_log_term never regresses.
+    conflict_dir = tmp_path / "conflict"
+    wal_c = SegmentedWalStorage(conflict_dir, max_segment_bytes=200, fsync=False)
+    await wal_c.load()
+    await wal_c.persist(
+        hard_state=HardState(1, "n1"),
+        entries=(_cmd(1, 1, b"a" * 60), _cmd(2, 1, b"b" * 60), _cmd(3, 1, b"c" * 60)),
+    )
+    await wal_c.close()
+
+    (conflict_dir / "snapshot.dat").write_bytes(_encode_snapshot(snap))
+
+    wal_c2 = SegmentedWalStorage(conflict_dir, max_segment_bytes=200, fsync=False)
+    try:
+        loaded_c = await wal_c2.load()
+        assert loaded_c.snapshot == snap
+        assert loaded_c.hard_state == HardState(current_term=3, voted_for=None)
+        assert loaded_c.entries == ()
+    finally:
+        await wal_c2.close()
+
+
+async def test_segmented_wal_preserves_hard_state_after_torn_roll_and_compaction(
+    tmp_path: Path,
+) -> None:
+    """If a crash truncates a fresh active segment to 0 bytes, compaction still keeps HardState."""
+    wal = SegmentedWalStorage(tmp_path, max_segment_bytes=256, fsync=False)
+    await wal.load()
+    await wal.persist(
+        hard_state=HardState(current_term=5, voted_for="n1"),
+        entries=(_cmd(1, 3, b"a" * 40), _cmd(2, 3, b"b" * 40)),
+    )
+    await wal.close()
+
+    # Simulate a crash mid-roll: wal-00000002.seg exists with a 3-byte torn header.
+    (tmp_path / "wal-00000002.seg").write_bytes(b"\x00\x00\x01")
+
+    wal2 = SegmentedWalStorage(tmp_path, max_segment_bytes=256, fsync=False)
+    try:
+        loaded = await wal2.load()
+        assert loaded.hard_state == HardState(current_term=5, voted_for="n1")
+        # Compact with hard_state=None -> must seed HardState before unlinking wal-00000001.seg.
+        snap = Snapshot(last_included_index=2, last_included_term=3, data=b"s2")
+        await wal2.persist(snapshot=snap)
+        assert len(wal2.segment_files()) == 1
+    finally:
+        await wal2.close()
+
+    wal3 = SegmentedWalStorage(tmp_path, max_segment_bytes=256, fsync=False)
+    try:
+        reloaded = await wal3.load()
+        assert reloaded.hard_state == HardState(current_term=5, voted_for="n1")
+        assert reloaded.snapshot == snap
+        assert reloaded.entries == ()
+    finally:
+        await wal3.close()
 
 
 async def test_segmented_wal_e2e_raft_kv_cluster_compaction_and_restart(tmp_path: Path) -> None:
@@ -251,9 +309,16 @@ async def test_segmented_wal_e2e_raft_kv_cluster_compaction_and_restart(tmp_path
         for i in range(25):
             await client.put(f"k-{i}", f"val-{i}-".encode() + b"z" * 60)
 
-        # Wait briefly so followers apply and auto-compact too.
-        await asyncio.sleep(0.2)
-        leader_id = next(nid for nid, rn in raft_nodes.items() if rn.status().role is Role.LEADER)
+        # Wait until leader has auto-compacted past index 20 (avoid fixed sleep).
+        deadline = asyncio.get_running_loop().time() + 3.0
+        leader_id: NodeId | None = None
+        while asyncio.get_running_loop().time() < deadline:
+            leaders = [nid for nid, rn in raft_nodes.items() if rn.is_leader]
+            if len(leaders) == 1 and raft_nodes[leaders[0]].status().snapshot_index >= 20:
+                leader_id = leaders[0]
+                break
+            await asyncio.sleep(0.01)
+        assert leader_id is not None
         assert raft_nodes[leader_id].status().snapshot_index >= 20
         # Auto-compaction must have unlinked obsolete sealed segments (wal-00000001..20 gone).
         segs_after_auto = storages[leader_id].segment_files()

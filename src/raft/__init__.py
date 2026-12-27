@@ -1,4 +1,22 @@
-"""Standard-compliant Python asyncio Raft module."""
+"""Standard-compliant Python 3.12+ asyncio Raft consensus library.
+
+Public API Overview:
+  - **High-Level Asyncio Runtime**: ``RaftNode``, ``RaftConfig``, ``StateMachine``,
+    ``Storage``, ``Transport``, ``RaftNodeProtocol``, ``ApplyResult``, ``NodeStatus``,
+    ``Role``, ``Snapshot``, ``HardState``, ``LogEntry``, ``EntryKind``, ``PersistedState``,
+    ``ConfigRejectReason``.
+  - **Built-In Storage & Transports**: ``FileWalStorage``, ``SegmentedWalStorage``,
+    ``InMemoryStorage``, ``AsyncioTcpTransport``, ``AsyncioUdpTransport``.
+  - **Exceptions**: ``RaftError``, ``NotLeaderError``, ``LeadershipLostError``,
+    ``ProposalTimeoutError``, ``NodeStoppedError``, ``ConfigChangeError``,
+    ``WalCorruptionError``, ``StorageClosedError``.
+  - **Advanced Sans-I/O Core**: ``RaftCore``, ``RaftEvent``, ``RaftEffect``,
+    all ``*Event`` / ``*Effect`` / ``*Request`` / ``*Response`` dataclasses,
+    ``encode_voters``, and ``decode_voters``.
+"""
+
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 
 from raft.core import (
     ApplyEntriesEffect,
@@ -8,6 +26,7 @@ from raft.core import (
     ClientProposalEvent,
     ConfigChangeCommittedEffect,
     ConfigChangeEvent,
+    ConfigRejectReason,
     ElectionTimeoutEvent,
     HeartbeatTimeoutEvent,
     InstallSnapshotEffect,
@@ -64,8 +83,14 @@ from raft.types import (
     Role,
     RpcMessage,
     Snapshot,
+    StorageClosedError,
     Term,
 )
+
+try:
+    __version__ = _pkg_version("pyraft-asyncio")
+except PackageNotFoundError:  # pragma: no cover - source checkout without installed dist-info
+    __version__ = "0.1.0"
 
 __all__ = [
     "AppendEntriesRequest",
@@ -81,6 +106,7 @@ __all__ = [
     "ConfigChangeCommittedEffect",
     "ConfigChangeError",
     "ConfigChangeEvent",
+    "ConfigRejectReason",
     "ElectionTimeoutEvent",
     "EntryKind",
     "FileWalStorage",
@@ -126,10 +152,12 @@ __all__ = [
     "StartEvent",
     "StateMachine",
     "Storage",
+    "StorageClosedError",
     "TakeSnapshotEvent",
     "Term",
     "Transport",
     "WalCorruptionError",
+    "__version__",
     "decode_voters",
     "encode_voters",
 ]

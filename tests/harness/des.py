@@ -6,11 +6,13 @@ import heapq
 import random
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import assert_never
 
 from raft.core import (
     ApplyEntriesEffect,
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
+    ClientProposalBatchEvent,
     ClientProposalEvent,
     ConfigChangeCommittedEffect,
     ConfigChangeEvent,
@@ -344,6 +346,22 @@ class SimulatedCluster:
         )
         return proposal_id
 
+    def submit_batch(self, node_id: NodeId, commands: Sequence[bytes]) -> list[int]:
+        """Schedule a ClientProposalBatchEvent on node_id and return its proposal_ids."""
+        pairs: list[tuple[int, bytes]] = []
+        ids: list[int] = []
+        for cmd in commands:
+            self._next_proposal_id += 1
+            pid = self._next_proposal_id
+            pairs.append((pid, cmd))
+            ids.append(pid)
+        self._schedule(
+            self.now_ms,
+            node_id,
+            ClientProposalBatchEvent(now_ms=self.now_ms, proposals=tuple(pairs)),
+        )
+        return ids
+
     def submit_to_leader(self, command: bytes) -> int:
         """Schedule a ClientProposalEvent on the current single leader."""
         leader = self.single_leader()
@@ -422,16 +440,6 @@ class SimulatedCluster:
         core = self._nodes[target]
         effects = core.step(raw_event)
         self.monitor.check_step_effects(target, effects)
-
-        # Verify ApplyEntriesEffect always precedes ReadBarrierReadyEffect in a step.
-        seen_ready = False
-        for eff in effects:
-            if isinstance(eff, ReadBarrierReadyEffect):
-                seen_ready = True
-            elif isinstance(eff, ApplyEntriesEffect) and seen_ready:
-                raise AssertionError(
-                    "ApplyEntriesEffect emitted after ReadBarrierReadyEffect in same step"
-                )
 
         for effect in effects:
             match effect:
@@ -512,6 +520,8 @@ class SimulatedCluster:
                             target, effect.message.term, effect.peer_id
                         )
                     self._deliver_rpc(target, effect.peer_id, effect.message)
+                case _:
+                    assert_never(effect)
 
         self._check_invariants()
         return True

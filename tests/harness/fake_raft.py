@@ -50,6 +50,20 @@ class FakeRaftNode(RaftNodeProtocol):
         del timeout
         return self._cluster.read_barrier_from(self)
 
+    async def add_server(self, node_id: NodeId, timeout: float | None = None) -> tuple[NodeId, ...]:
+        del node_id, timeout
+        raise NotImplementedError("FakeRaftNode does not simulate dynamic membership changes")
+
+    async def remove_server(
+        self, node_id: NodeId, timeout: float | None = None
+    ) -> tuple[NodeId, ...]:
+        del node_id, timeout
+        raise NotImplementedError("FakeRaftNode does not simulate dynamic membership changes")
+
+    async def compact_log(self, timeout: float | None = None) -> None:
+        del timeout
+        return None
+
     def status(self) -> NodeStatus:
         role = Role.LEADER if self._cluster.leader_id == self.node_id else Role.FOLLOWER
         last_entry = self._cluster.log[-1]

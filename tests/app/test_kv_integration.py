@@ -222,6 +222,20 @@ async def test_submit_failure_without_commit_and_redirect_without_hint(
             del timeout
             return 0
 
+        async def add_server(self, node_id: str, timeout: float | None = None) -> tuple[str, ...]:
+            del node_id, timeout
+            raise NotImplementedError
+
+        async def remove_server(
+            self, node_id: str, timeout: float | None = None
+        ) -> tuple[str, ...]:
+            del node_id, timeout
+            raise NotImplementedError
+
+        async def compact_log(self, timeout: float | None = None) -> None:
+            del timeout
+            return None
+
         def status(self) -> Any:
             raise AssertionError("not used")
 

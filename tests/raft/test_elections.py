@@ -12,6 +12,7 @@ from raft.core import (
     PersistEffect,
     RaftConfig,
     RaftCore,
+    ResetElectionTimerEffect,
     RpcReceivedEvent,
     SendRpcEffect,
     StartEvent,
@@ -275,8 +276,9 @@ def test_higher_term_step_down_on_all_rpc_types() -> None:
             config=RaftConfig(pre_vote=False),
             rng=random.Random(1),
         )
-        core.step(StartEvent(now_ms=0))
-        core.step(ElectionTimeoutEvent(now_ms=200, timer_id=core._election_timer_id))
+        start_eff = core.step(StartEvent(now_ms=0))
+        timer_id = next(e.timer_id for e in start_eff if isinstance(e, ResetElectionTimerEffect))
+        core.step(ElectionTimeoutEvent(now_ms=200, timer_id=timer_id))
         core.step(
             RpcReceivedEvent(
                 now_ms=205,
@@ -366,7 +368,8 @@ def test_stale_rpcs_duplicate_votes_and_stale_timers() -> None:
         persisted=PersistedState(HardState(current_term=3, voted_for="n1"), ()),
         rng=random.Random(1),
     )
-    core.step(StartEvent(now_ms=0))
+    start_eff = core.step(StartEvent(now_ms=0))
+    old_timer = next(e.timer_id for e in start_eff if isinstance(e, ResetElectionTimerEffect))
 
     # Stale RequestVoteRequest rejected
     eff = core.step(
@@ -402,7 +405,6 @@ def test_stale_rpcs_duplicate_votes_and_stale_timers() -> None:
     )
 
     # Stale timer ignored
-    old_timer = core._election_timer_id
     assert core.step(ElectionTimeoutEvent(now_ms=50, timer_id=old_timer - 1)) == []
     assert core.step(HeartbeatTimeoutEvent(now_ms=50, timer_id=999)) == []
 

@@ -61,8 +61,11 @@ def test_2015_erratum_blocks_config_change_before_current_term_commit() -> None:
         config=RaftConfig(pre_vote=False, append_noop_on_election=False),
         rng=random.Random(1),
     )
-    core.step(StartEvent(now_ms=0))
-    core.step(ElectionTimeoutEvent(now_ms=200, timer_id=core._election_timer_id))
+    from raft import ResetElectionTimerEffect
+
+    start_eff = core.step(StartEvent(now_ms=0))
+    timer_id = next(e.timer_id for e in start_eff if isinstance(e, ResetElectionTimerEffect))
+    core.step(ElectionTimeoutEvent(now_ms=200, timer_id=timer_id))
     core.step(
         RpcReceivedEvent(
             now_ms=205,

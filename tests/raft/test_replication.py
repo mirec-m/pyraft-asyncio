@@ -13,6 +13,7 @@ from raft.core import (
     RaftConfig,
     RaftCore,
     RejectProposalEffect,
+    ResetElectionTimerEffect,
     RpcReceivedEvent,
     SendRpcEffect,
     StartEvent,
@@ -56,8 +57,9 @@ def _make_leader_core(
         persisted=persisted,
         rng=random.Random(1),
     )
-    core.step(StartEvent(now_ms=0))
-    core.step(ElectionTimeoutEvent(now_ms=200, timer_id=core._election_timer_id))
+    start_eff = core.step(StartEvent(now_ms=0))
+    timer_id = next(e.timer_id for e in start_eff if isinstance(e, ResetElectionTimerEffect))
+    core.step(ElectionTimeoutEvent(now_ms=200, timer_id=timer_id))
     assert core.current_term == term
     last_idx = core.log[-1].index
     last_term = core.log[-1].term
@@ -202,19 +204,29 @@ def test_figure_7_log_divergence_convergence(label: str, follower_terms: list[in
         raft_config=RaftConfig(pre_vote=False, append_noop_on_election=False),
         initial_storage=initial,
     )
-    # Force n1 to win term 8 (n1 has higher term 8 and heartbeat immediately replicates)
-    # Use direct RPC exchange so n2 cannot interrupt n1.
+    # Elect n1 legitimately in term 8 (starting from term 7 -> election increments to term 8)
+    # and use direct RPC exchange so n2 cannot interrupt n1.
+    from raft import RequestVoteResponse, ResetElectionTimerEffect
+
     leader = RaftCore(
         "n1",
         ["n2"],
         config=RaftConfig(pre_vote=False, append_noop_on_election=False),
-        persisted=initial["n1"],
+        persisted=PersistedState(HardState(current_term=7), leader_entries),
         rng=random.Random(1),
     )
-    leader._role = Role.LEADER
-    leader._leader_id = "n1"
-    leader._next_index = {"n2": len(leader_entries) + 1}
-    leader._match_index = {"n2": 0}
+    start_effs = leader.step(StartEvent(now_ms=0))
+    elec_timer = next(e.timer_id for e in start_effs if isinstance(e, ResetElectionTimerEffect))
+    leader.step(ElectionTimeoutEvent(now_ms=200, timer_id=elec_timer))
+    leader_effects = leader.step(
+        RpcReceivedEvent(
+            now_ms=205,
+            sender="n2",
+            message=RequestVoteResponse(term=8, vote_granted=True, pre_vote=False),
+        )
+    )
+    assert leader.role is Role.LEADER
+    assert leader.current_term == 8
 
     follower = RaftCore(
         "n2",
@@ -225,17 +237,15 @@ def test_figure_7_log_divergence_convergence(label: str, follower_terms: list[in
     )
     follower_storage = cluster.storage("n2")
 
-    # Pump AppendEntries round-trips until prefix 1..10 converges.
-    leader_effects = leader.step(
+    # Stale term response must be ignored cleanly.
+    stale_effects = leader.step(
         RpcReceivedEvent(
-            now_ms=10,
+            now_ms=210,
             sender="n2",
             message=AppendEntriesResponse(term=7, success=False),
         )
     )
-    leader.step(StartEvent(now_ms=0))
-    assert not leader_effects  # stale term response ignored
-    leader._become_leader(0, leader_effects := [])
+    assert not stale_effects
 
     def _pump(initial_effects: list[object]) -> None:
         pending: list[tuple[str, str, AppendEntriesRequest | AppendEntriesResponse]] = [

@@ -5,7 +5,16 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from raft.core import PersistEffect, RaftEffect, SendRpcEffect
+from raft.core import (
+    ApplyEntriesEffect,
+    ConfigChangeCommittedEffect,
+    InstallSnapshotEffect,
+    PersistEffect,
+    ProposalCommittedEffect,
+    RaftEffect,
+    ReadBarrierReadyEffect,
+    SendRpcEffect,
+)
 from raft.types import LogEntry, LogIndex, NodeId, Role, Term
 
 
@@ -37,15 +46,26 @@ class RaftInvariantMonitor:
         self.applied_entries: dict[LogIndex, LogEntry] = {}
 
     def check_step_effects(self, node_id: NodeId, effects: Sequence[RaftEffect]) -> None:
-        """Enforce Persist-Before-Send: no PersistEffect may follow a SendRpcEffect."""
-        seen_send = False
+        """Enforce Persist-Before-Send/Restore and Apply-Before-Notify effect ordering."""
+        seen_external = False
+        seen_notify = False
         for effect in effects:
-            if isinstance(effect, SendRpcEffect):
-                seen_send = True
-            elif isinstance(effect, PersistEffect) and seen_send:
+            if isinstance(effect, (SendRpcEffect, InstallSnapshotEffect)):
+                seen_external = True
+            elif isinstance(effect, PersistEffect) and seen_external:
                 raise InvariantViolation(
                     f"Persist-before-send violated on {node_id!r}: "
-                    "PersistEffect emitted after SendRpcEffect"
+                    "PersistEffect emitted after SendRpcEffect/InstallSnapshotEffect"
+                )
+            if isinstance(
+                effect,
+                (ProposalCommittedEffect, ReadBarrierReadyEffect, ConfigChangeCommittedEffect),
+            ):
+                seen_notify = True
+            elif isinstance(effect, ApplyEntriesEffect) and seen_notify:
+                raise InvariantViolation(
+                    f"Apply-before-notify violated on {node_id!r}: "
+                    "ApplyEntriesEffect emitted after client commit/ready effect"
                 )
 
     def record_vote_granted(self, voter_id: NodeId, term: Term, candidate_id: NodeId) -> None:
