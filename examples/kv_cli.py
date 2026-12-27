@@ -428,6 +428,10 @@ class RemoteShell:
 
 
 async def _run_repl(client: RemoteKVClient) -> None:
+    # Enable arrow-up/down command history and line editing on POSIX terminals (stdlib).
+    with contextlib.suppress(ImportError):
+        import readline  # noqa: F401
+
     shell = RemoteShell(client)
     print(format_cluster_status(await client.cluster_status()))
     print("\nType 'help' for commands, 'quit' to exit.")

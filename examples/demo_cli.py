@@ -578,6 +578,10 @@ class DemoShell:
 
 async def run_repl(cluster: DemoCluster) -> None:
     """Run the interactive prompt loop without blocking Raft's asyncio event loop."""
+    # Enable arrow-up/down command history and line editing on POSIX terminals (stdlib).
+    with contextlib.suppress(ImportError):
+        import readline  # noqa: F401
+
     shell = DemoShell(cluster)
     await cluster.start()
     try:

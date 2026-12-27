@@ -24,7 +24,12 @@ Closely follows Ongaro & Ousterhout's [*In Search of an Understandable Consensus
 
 ## Quick Start (Standalone `raft` Library)
 
-A complete, self-contained 3-node local cluster using only `raft` (no repo examples needed):
+A complete, self-contained 3-node local cluster using only `raft` (no repo examples needed).
+
+To use `raft` in your own application, you plug three components into each `RaftNode`:
+1. **Your `StateMachine`** — your in-memory application logic (here, a simple replicated counter). Every node runs its own copy; Raft guarantees every node receives the exact same committed commands in the exact same order.
+2. **A `Storage` backend** — saves each node's Raft state to disk so it survives crashes and restarts (current term, who it voted for, log entries, and snapshots). The example uses **`FileWalStorage`**, which writes every change to a checksummed, crash-safe **Write-Ahead Log (WAL)** file (`raft.wal`) + `snapshot.dat` inside a dedicated folder per node. *(Alternatives: `SegmentedWalStorage` for rolling multi-file logs in larger clusters, or `InMemoryStorage` for fast ephemeral tests.)*
+3. **A `Transport`** — sends Raft RPC messages between nodes over the network (`AsyncioTcpTransport` or `AsyncioUdpTransport`).
 
 ```python
 import asyncio
@@ -44,68 +49,115 @@ from raft import (
 
 
 class CounterStateMachine:
-    """Minimal deterministic StateMachine (callbacks run synchronously on the event loop)."""
+    """Your application logic plugged into Raft (must implement apply, snapshot, restore).
+
+    Rules every StateMachine must follow:
+      - Synchronous & fast: Raft calls these methods directly on the asyncio event loop.
+      - Deterministic: given the same sequence of commands, every node must compute the
+        exact same state and return value (no random numbers, current wall-clock time,
+        or external network calls inside apply()).
+    """
 
     def __init__(self) -> None:
         self.value = 0
 
     def apply(self, index: LogIndex, command: bytes) -> bytes:
-        # Note: `index` is strictly increasing but non-contiguous (NOOP/CONFIG entries are skipped).
+        """Run one committed command and return result bytes to the waiting submit() caller.
+
+        - `command`: the exact raw bytes originally passed to `RaftNode.submit(command)`.
+        - `index`: Raft log position of this command. Always strictly increasing, though
+          numbers may skip ahead because Raft-internal NOOP/CONFIG entries are not sent here.
+        - Return value: raw bytes delivered back to the client in `ApplyResult.result`.
+        """
         delta = int(command.decode())
         self.value += delta
         return str(self.value).encode()
 
     def snapshot(self) -> bytes:
+        """Serialize the entire in-memory app state to bytes for log compaction.
+
+        Raft calls this when compacting old log entries (either automatically via
+        `snapshot_threshold_entries` or manually via `compact_log()`).
+        """
         return json.dumps({"value": self.value}).encode()
 
     def restore(self, last_included_index: LogIndex, data: bytes) -> None:
-        del last_included_index
+        """Replace in-memory app state from snapshot bytes (on restart or follower catch-up).
+
+        `last_included_index` is the highest Raft log index already reflected in `data`;
+        Raft will only call `apply()` for log entries strictly *after* that index.
+        """
+        del last_included_index  # A real app can save this if it tracks its own last_applied.
         self.value = int(json.loads(data.decode())["value"])
 
 
 async def main() -> None:
+    # Step 1: Define the 3 nodes and shared Raft protocol settings.
+    # `snapshot_threshold_entries=50` tells each node to automatically snapshot and shrink
+    # its on-disk WAL after every 50 applied log entries.
     node_ids = ("n1", "n2", "n3")
     cfg = RaftConfig(snapshot_threshold_entries=50)
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+
+        # Step 2: Create one Transport, one Storage directory, and one StateMachine per node.
+        # - AsyncioTcpTransport(..., port=0): asks the OS to pick a free localhost TCP port.
+        # - FileWalStorage(root / nid): crash-safe disk folder holding `raft.wal` (append-only
+        #   write-ahead log) and `snapshot.dat`. Every node MUST have its own folder so nodes
+        #   never overwrite each other's log or vote history; if a node restarts later with the
+        #   same folder, Raft automatically reloads its snapshot and replays its log.
         transports = {nid: AsyncioTcpTransport(nid, "127.0.0.1", 0, {}) for nid in node_ids}
         storages = {nid: FileWalStorage(root / nid) for nid in node_ids}
         sms = {nid: CounterStateMachine() for nid in node_ids}
         nodes: dict[str, RaftNode] = {}
 
+        # Start all transports first so each node receives its assigned `bound_port`.
         for t in transports.values():
             await t.start()
         try:
+            # Tell every node's transport the (host, port) of its peers.
+            # (Across separate machines, pass known host:port pairs directly in peer_addrs.)
             for nid, t in transports.items():
                 for peer_id, peer_t in transports.items():
                     if peer_id != nid:
                         t.update_peer_addr(peer_id, ("127.0.0.1", peer_t.bound_port))
 
+            # Step 3: Create and start each RaftNode.
+            # `peers` must list the *other* node IDs in the cluster (excluding `nid` itself).
             for nid in node_ids:
                 peers = [p for p in node_ids if p != nid]
                 rn = RaftNode(nid, peers, sms[nid], storages[nid], transports[nid], config=cfg)
                 await rn.start()
                 nodes[nid] = rn
 
-            # Wait for a leader to be elected
+            # Step 4: Wait until the cluster elects a leader (takes ~150-300 ms by default).
             while not any(n.is_leader for n in nodes.values()):
                 await asyncio.sleep(0.02)
             leader_id = next(nid for nid, n in nodes.items() if n.is_leader)
 
-            # Submit a write (timeouts are in seconds) with standard redirect/retry handling
+            # Step 5: Replicate a write through the leader (timeouts are in seconds).
+            # `submit()` writes to the leader's WAL, replicates to a majority, runs `apply()`,
+            # and returns ApplyResult(index, term, result) once committed.
             try:
                 res = await nodes[leader_id].submit(b"42", timeout=2.0)
                 print(f"Committed at index={res.index}, term={res.term}, value={res.result.decode()}")
             except NotLeaderError as exc:
+                # We contacted a follower; retry against `exc.leader_id` if known.
                 print(f"Redirect to leader: {exc.leader_id}")
             except LeadershipLostError:
+                # Leader stepped down mid-write: the entry *may* still commit on the new leader,
+                # so production clients retry with a unique request ID for deduplication.
                 print("Outcome ambiguous; retry with idempotent command")
 
-            # Linearizable read via ReadIndex barrier
+            # Step 6: Perform a linearizable read via ReadIndex (zero disk writes).
+            # `read_barrier()` confirms with a majority that this node is still the leader and
+            # has applied every write committed before the read started, so reading the local
+            # StateMachine directly right afterward can never return stale data.
             barrier_idx = await nodes[leader_id].read_barrier(timeout=2.0)
             print(f"Linearizable value at index {barrier_idx}: {sms[leader_id].value}")
         finally:
+            # Step 7: Shut down cleanly in reverse order: RaftNodes -> Transports -> Storages.
             for rn in nodes.values():
                 await rn.stop()
             for t in transports.values():
