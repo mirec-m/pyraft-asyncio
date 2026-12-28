@@ -45,7 +45,7 @@ class _RecordingSM:
         self.commands = data.split(b"\n") if data else []
 
 
-async def _wait_for_leader(nodes: dict[NodeId, RaftNode], timeout: float = 3.0) -> NodeId:
+async def _wait_for_leader(nodes: dict[NodeId, RaftNode], timeout: float = 5.0) -> NodeId:
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         leaders = [nid for nid, n in nodes.items() if n.status().role is Role.LEADER]
@@ -59,7 +59,7 @@ async def _wait_for_commands(
     sms: dict[NodeId, _RecordingSM],
     expected: list[bytes],
     node_ids: tuple[NodeId, ...],
-    timeout: float = 3.0,
+    timeout: float = 5.0,
 ) -> None:
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
@@ -73,10 +73,13 @@ async def _wait_for_commands(
 
 async def test_three_node_real_asyncio_cluster_failover_and_restart(tmp_path: Path) -> None:
     node_ids = ("n1", "n2", "n3")
+    # This test runs with real os.fsync() enabled on every node; keep election timeouts well
+    # above slow virtualized CI disk fsync latency (which can spike to 50-150 ms) so normal
+    # writes never trigger spurious Check-Quorum step-downs or elections.
     cfg = RaftConfig(
-        election_timeout_min_ms=100,
-        election_timeout_max_ms=180,
-        heartbeat_interval_ms=30,
+        election_timeout_min_ms=400,
+        election_timeout_max_ms=700,
+        heartbeat_interval_ms=80,
         pre_vote=True,
     )
     transports: dict[NodeId, AsyncioTcpTransport] = {
@@ -111,11 +114,11 @@ async def test_three_node_real_asyncio_cluster_failover_and_restart(tmp_path: Pa
             await nodes[nid].start()
 
         leader = await _wait_for_leader(nodes)
-        r1 = await nodes[leader].submit(b"hello", timeout=2.0)
-        r2 = await nodes[leader].submit(b"world", timeout=2.0)
+        r1 = await nodes[leader].submit(b"hello", timeout=3.0)
+        r2 = await nodes[leader].submit(b"world", timeout=3.0)
         assert r1.result == b"ok:hello"
         assert r2.result == b"ok:world"
-        assert await nodes[leader].read_barrier(timeout=2.0) == r2.index
+        assert await nodes[leader].read_barrier(timeout=3.0) == r2.index
         await _wait_for_commands(sms, [b"hello", b"world"], node_ids)
 
         # Stop a follower, commit more, restart from FileWalStorage -> full replay catch-up
@@ -125,7 +128,7 @@ async def test_three_node_real_asyncio_cluster_failover_and_restart(tmp_path: Pa
         await transports[follower].stop()
         await storages[follower].close()
 
-        await nodes[leader].submit(b"while-down", timeout=2.0)
+        await nodes[leader].submit(b"while-down", timeout=3.0)
 
         transports[follower] = AsyncioTcpTransport(
             follower, "127.0.0.1", follower_port, {}, reconnect_delay_s=0.02
@@ -155,7 +158,7 @@ async def test_three_node_real_asyncio_cluster_failover_and_restart(tmp_path: Pa
         remaining = {k: v for k, v in nodes.items() if k != leader}
         new_leader = await _wait_for_leader(remaining)
         assert new_leader != leader
-        await nodes[new_leader].submit(b"after-failover", timeout=2.0)
+        await nodes[new_leader].submit(b"after-failover", timeout=3.0)
         await _wait_for_commands(
             sms,
             [b"hello", b"world", b"while-down", b"after-failover"],
