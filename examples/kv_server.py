@@ -2,9 +2,12 @@
 
 Run 3 separate OS processes locally (Step 1) using the shared cluster config:
 
-    python examples/kv_server.py --id n1 --cluster examples/cluster_local.json --data-dir ./data/n1
-    python examples/kv_server.py --id n2 --cluster examples/cluster_local.json --data-dir ./data/n2
-    python examples/kv_server.py --id n3 --cluster examples/cluster_local.json --data-dir ./data/n3
+    .venv/bin/python examples/kv_server.py --id n1 --cluster examples/cluster_local.json \
+        --data-dir ./data/n1
+    .venv/bin/python examples/kv_server.py --id n2 --cluster examples/cluster_local.json \
+        --data-dir ./data/n2
+    .venv/bin/python examples/kv_server.py --id n3 --cluster examples/cluster_local.json \
+        --data-dir ./data/n3
 
 Or run across 3 different machines (Step 2) by putting each machine's LAN IP in ``cluster.json``
 and binding to ``0.0.0.0``:
@@ -216,8 +219,7 @@ class KVServerApp:
             await self.transport.stop()
             self.transport = None
         if self.storage is not None:
-            if isinstance(self.storage, (FileWalStorage, SegmentedWalStorage)):
-                await self.storage.close()
+            await self.storage.close()
             self.storage = None
         self._emit("stopped.")
 

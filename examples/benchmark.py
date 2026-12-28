@@ -4,12 +4,13 @@ Run directly from the repository root:
 
     .venv/bin/python examples/benchmark.py
     .venv/bin/python examples/benchmark.py --compare
+    .venv/bin/python examples/benchmark.py --transport udp --ops 400 --concurrency 1,16,64
     .venv/bin/python examples/benchmark.py --storage wal-fsync --ops 200 --concurrency 1,16
-    .venv/bin/python examples/benchmark.py --storage memory --ops 1000 --concurrency 1,16,64
+    .venv/bin/python examples/benchmark.py --storage segmented-fsync --ops 200 --concurrency 1,16
 
-Measures throughput (ops/sec) and p50 / p95 / p99 latencies (ms) across a live 3-node
-localhost TCP Raft cluster. Use ``--compare`` to benchmark ``pipeline=False`` vs
-``pipeline=True`` back-to-back.
+Measures throughput (ops/sec) and p50 / p95 / p99 latencies (ms) across a live local TCP or
+UDP Raft cluster. Use ``--compare`` to benchmark baseline (``pipeline=False, max_batch=1``)
+against pipelined + batched (``pipeline=True, max_batch=64``) back-to-back.
 """
 
 from __future__ import annotations
@@ -40,10 +41,11 @@ from raft import (  # noqa: E402
     RaftConfig,
     RaftNode,
     Role,
+    SegmentedWalStorage,
 )
 from raft.interfaces import Storage  # noqa: E402
 
-StorageMode = Literal["memory", "wal-nofsync", "wal-fsync"]
+StorageMode = Literal["memory", "wal-nofsync", "wal-fsync", "segmented-nofsync", "segmented-fsync"]
 TransportMode = Literal["tcp", "udp"]
 BenchTransport = AsyncioTcpTransport | AsyncioUdpTransport
 
@@ -152,6 +154,12 @@ class _BenchCluster:
             storage: Storage
             if self.storage_mode == "memory":
                 storage = InMemoryStorage()
+            elif self.storage_mode in ("segmented-nofsync", "segmented-fsync"):
+                assert self._tmp_dir is not None
+                storage = SegmentedWalStorage(
+                    self._tmp_dir / nid,
+                    fsync=(self.storage_mode == "segmented-fsync"),
+                )
             else:
                 assert self._tmp_dir is not None
                 storage = FileWalStorage(
@@ -193,8 +201,7 @@ class _BenchCluster:
         for t in self.transports.values():
             await t.stop()
         for s in self.storages.values():
-            if isinstance(s, FileWalStorage):
-                await s.close()
+            await s.close()
         if self._tmp_dir is not None and self._tmp_dir.exists():
             shutil.rmtree(self._tmp_dir, ignore_errors=True)
 
@@ -358,7 +365,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--storage",
-        choices=("memory", "wal-nofsync", "wal-fsync"),
+        choices=("memory", "wal-nofsync", "wal-fsync", "segmented-nofsync", "segmented-fsync"),
         default="memory",
         help="Storage backend mode (default: memory).",
     )

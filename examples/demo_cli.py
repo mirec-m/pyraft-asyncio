@@ -3,12 +3,13 @@
 Run directly from the repository root (no extra dependencies required):
 
     .venv/bin/python examples/demo_cli.py
-    .venv/bin/python examples/demo_cli.py --nodes 5 --snapshot-threshold 20
+    .venv/bin/python examples/demo_cli.py --nodes 5 --transport udp --storage segmented
 
-The demo runs real ``RaftNode`` instances over localhost TCP (``AsyncioTcpTransport``) with
-crash-safe disk logs (``FileWalStorage``). User input is read on a background thread via
-``asyncio.to_thread`` so Raft heartbeats, elections, and replication keep running smoothly
-while waiting at the prompt.
+The demo runs real ``RaftNode`` instances over localhost TCP or UDP (``AsyncioTcpTransport``
+or ``AsyncioUdpTransport``) with crash-safe disk logs (``FileWalStorage`` or
+``SegmentedWalStorage``). User input is read on a background thread via ``asyncio.to_thread``
+so Raft heartbeats, elections, and replication keep running smoothly while waiting at the
+prompt.
 """
 
 from __future__ import annotations
@@ -42,10 +43,23 @@ from raft import (  # noqa: E402
     RaftError,
     RaftNode,
     Role,
+    SegmentedWalStorage,
 )
 
 TransportKind = Literal["tcp", "udp"]
+StorageKind = Literal["wal", "segmented"]
 DemoTransport = AsyncioTcpTransport | AsyncioUdpTransport
+DemoStorage = FileWalStorage | SegmentedWalStorage
+
+
+def _wal_bytes(data_dir: Path) -> int:
+    if not data_dir.exists():
+        return 0
+    return sum(
+        p.stat().st_size
+        for p in data_dir.iterdir()
+        if p.is_file() and (p.name == "raft.wal" or p.name.endswith(".seg"))
+    )
 
 
 @dataclass
@@ -59,7 +73,7 @@ class _NodeSlot:
     kv: KVNode | None = None
     sm: KVStateMachine | None = None
     transport: DemoTransport | None = None
-    storage: FileWalStorage | None = None
+    storage: DemoStorage | None = None
     port: int | None = None
 
 
@@ -74,11 +88,13 @@ class DemoCluster:
         config: RaftConfig | None = None,
         request_timeout: float = 2.0,
         transport_kind: TransportKind = "tcp",
+        storage_kind: StorageKind = "wal",
     ) -> None:
         if num_nodes < 1:
             raise ValueError("num_nodes must be >= 1")
         self._num_nodes = num_nodes
         self._transport_kind: TransportKind = transport_kind
+        self._storage_kind: StorageKind = storage_kind
         self._owns_dir = data_dir is None
         self.data_dir = (
             Path(tempfile.mkdtemp(prefix="pyraft-demo-")) if data_dir is None else Path(data_dir)
@@ -150,6 +166,11 @@ class DemoCluster:
         if self._owns_dir and self.data_dir.exists():
             shutil.rmtree(self.data_dir, ignore_errors=True)
 
+    def _make_storage(self, data_dir: Path) -> DemoStorage:
+        if self._storage_kind == "segmented":
+            return SegmentedWalStorage(data_dir)
+        return FileWalStorage(data_dir)
+
     async def _boot_slot(
         self,
         slot: _NodeSlot,
@@ -158,7 +179,7 @@ class DemoCluster:
         join: bool,
     ) -> None:
         assert slot.transport is not None
-        storage = FileWalStorage(slot.data_dir)
+        storage = self._make_storage(slot.data_dir)
         sm = KVStateMachine()
         raft = RaftNode(
             node_id=slot.node_id,
@@ -358,10 +379,9 @@ class DemoCluster:
         lines: list[str] = []
         for slot in targets:
             assert slot.raft is not None
-            wal_path = slot.data_dir / "raft.wal"
-            before = wal_path.stat().st_size if wal_path.exists() else 0
+            before = _wal_bytes(slot.data_dir)
             snap = await slot.raft.compact_log()
-            after = wal_path.stat().st_size if wal_path.exists() else 0
+            after = _wal_bytes(slot.data_dir)
             if snap is None:
                 lines.append(f"{slot.node_id}: nothing new to compact (WAL {after} B)")
             else:
@@ -399,8 +419,7 @@ class DemoCluster:
         sep = "-" * len(header)
         rows = [header, sep]
         for nid, slot in self._slots.items():
-            wal_path = slot.data_dir / "raft.wal"
-            wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+            wal_bytes = _wal_bytes(slot.data_dir)
             if not slot.running or slot.raft is None:
                 rows.append(
                     f"{nid:<6} {'STOPPED':<7} {'-':<9} {'-':>4} {'-':<6} "
@@ -620,6 +639,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Network transport protocol (default: tcp).",
     )
     parser.add_argument(
+        "--storage",
+        choices=("wal", "segmented"),
+        default="wal",
+        help="Disk WAL storage backend (default: wal).",
+    )
+    parser.add_argument(
         "--data-dir",
         type=Path,
         default=None,
@@ -665,6 +690,7 @@ def main(argv: list[str] | None = None) -> None:
         data_dir=args.data_dir,
         config=config,
         transport_kind=args.transport,
+        storage_kind=args.storage,
     )
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(run_repl(cluster))

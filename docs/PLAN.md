@@ -1,5 +1,7 @@
 # Engineering Plan: Standard-Compliant Python `asyncio` Raft Module
 
+> **Note:** Sections 1–4 preserve the original phased engineering plan created at project inception (when `kv_app` initially lived under `src/kv_app/`). For the current repository layout, see [README.md](../README.md); for everything delivered beyond Phase 4, see Section 5 below.
+
 ## 1. Confirmed Decisions & Scope
 
 - **Runtime:** Python 3.12+ (managed locally via `uv`), **zero third-party runtime dependencies** (stdlib only for TCP transport, CRC32 WAL, JSON/base64 codecs). Dev-only dependencies: `pytest`, `pytest-asyncio`, `pytest-cov`, `hypothesis`, `mypy`, `ruff`.
@@ -121,4 +123,11 @@ All planned phases are implemented and verified:
 - **Phase 4B:** Single-server Dynamic Membership Changes (Dissertation §4.1 + July 2015 Erratum, `join=True` joining nodes, leader self-removal §4.2.2, snapshot voter persistence).
 - **Phase 4C:** Zero-log-write ReadIndex (§6.4 with `heartbeat_ctx`) and Check-Quorum (§9.6 isolated leader self-step-down).
 - **Phase 4D:** Large-scale seeded DES chaos fuzzing + dynamic membership/snapshot chaos + Hypothesis shrinking fault-schedule fuzzer (`tests/raft/test_simulation_fuzz.py`).
+- **Post-Phase-4 Additions:**
+  - **Packaging & Repository Polish:** moved sample KV app from `src/kv_app/` to `examples/kv_app/` so wheels ship only `raft/` (+ PEP 561 `py.typed` and MIT `LICENSE`), moved `PLAN.md` to `docs/PLAN.md`.
+  - **Performance & Throughput:** AppendEntries pipelining (`pipeline=True`, `max_inflight_msgs`), opportunistic group-commit batching (`max_batch_size`, `ClientProposalBatchEvent`), per-RPC entry/byte caps, and load/latency benchmark (`examples/benchmark.py`).
+  - **Additional Storage & Transport Backends:** rolling `SegmentedWalStorage` with prefix-segment deletion (`src/raft/storage/segmented_wal.py`) and `AsyncioUdpTransport` with CRC32 framing and automatic fragmentation/reassembly (`src/raft/transport/udp.py`).
+  - **Hardening & Refactor:** decomposed `RaftCore` internals (`events.py`, `_state.py`, `_serde.py`, `_wal_common.py`), leader-side chunked `InstallSnapshot`, disruptive non-voter `RequestVote` lease guard (§4.2.3), `StorageClosedError`, `RaftNode` async context manager & `is_leader`, and edge-case tests (`tests/raft/test_hardening_and_edge_cases.py`).
+  - **Interactive & Distributed Examples:** single-process interactive CLI (`examples/demo_cli.py` with `readline` history), multi-process/multi-machine HTTP/JSON server + remote CLI (`examples/kv_server.py`, `examples/kv_cli.py`, `examples/kv_http.py`, `examples/cluster_local.json`), and real multi-process integration tests (`tests/app/test_multiprocess_cluster.py`).
+  - **CI:** GitHub Actions workflow (`.github/workflows/ci.yml`) running `ruff`, `mypy --strict`, Python 3.12 & 3.13 `pytest` + branch coverage, and wheel build/import verification.
 

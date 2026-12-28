@@ -6,13 +6,13 @@ A standard-compliant, zero-runtime-dependency **Python 3.12+ `asyncio` Raft** co
 
 ## Installation
 
-```bash
-pip install pyraft-asyncio
-# or with uv:
-uv add pyraft-asyncio
-```
+Install directly from GitHub (Python 3.12+, zero runtime dependencies):
 
-Requires **Python 3.12+** with **zero runtime dependencies**.
+```bash
+pip install git+https://github.com/mirec-m/pyraft-asyncio.git
+# or with uv:
+uv add git+https://github.com/mirec-m/pyraft-asyncio.git
+```
 
 ## Protocol Features
 
@@ -174,12 +174,16 @@ asyncio.run(main())
 ## Architecture
 
 ```text
+.github/
+└── workflows/
+    └── ci.yml               # GitHub Actions CI: ruff, mypy, pytest (3.12/3.13), wheel verify
 src/
 └── raft/                    # Installable Raft consensus library (PEP 561 typed)
     ├── py.typed             # Type-checking marker for downstream mypy/pyright users
     ├── types.py             # Frozen RPC, LogEntry, Snapshot, HardState, and RaftError types
     ├── interfaces.py        # Protocols: StateMachine, Storage, Transport, RaftNodeProtocol
     ├── events.py            # RaftConfig, RaftEvent, RaftEffect, and voter-list codecs
+    ├── _serde.py            # Shared strict JSON/base64 LogEntry serialization helpers
     ├── _state.py            # Internal _RaftLog, _LeaderState, _SnapshotReceiver, _StepContext
     ├── core.py              # Pure sans-I/O deterministic RaftCore (RaftEvent -> [RaftEffect])
     ├── node.py              # Single-actor asyncio RaftNode (strict Persist-Before-Send)
@@ -192,7 +196,7 @@ src/
         ├── tcp.py           # Length-prefixed AsyncioTcpTransport (bounded queues & timeouts)
         └── udp.py           # AsyncioUdpTransport with CRC32 framing & automatic fragmentation
 examples/
-├── benchmark.py             # Load & latency benchmark (memory / WAL / fsync, --compare)
+├── benchmark.py             # Load & latency benchmark (memory / WAL / segmented, --compare)
 ├── cluster_local.json       # Ready-to-run 3-process localhost cluster configuration
 ├── demo_cli.py              # Single-process interactive Raft + KV cluster REPL
 ├── kv_cli.py                # Remote HTTP/JSON CLI & REPL for multi-process / multi-machine clusters
@@ -210,16 +214,16 @@ tests/
 │   ├── des.py               # Pure synchronous heapq Discrete-Event Simulator
 │   └── linearizability.py   # Per-key compositional Wing & Gong linearizability checker
 ├── app/                     # KV unit, negative, integration, Hypothesis & real-Raft E2E tests
-└── raft/                    # Elections, Figure 7/8, partitions, WAL, TCP, snapshots, membership, fuzz
+└── raft/                    # Elections, Figure 7/8, partitions, WAL, TCP/UDP, snapshots, membership, fuzz
 docs/
 └── PLAN.md                  # Detailed design log and failure matrix
 ```
 
 ### Key Design Invariants
 - **Sans-I/O Core + Single-Actor Shell:** `RaftCore.step(event)` is pure, synchronous, and 100% deterministic. `RaftNode` drains a single `asyncio.Queue` sequentially and always awaits `Storage.persist()` before dispatching any `SendRpcEffect` or `InstallSnapshotEffect`.
-- **Non-Blocking Transport:** `AsyncioTcpTransport.send()` enqueues onto bounded per-peer queues and drops on overflow or oversize frames so a dead peer never stalls the leader actor.
+- **Non-Blocking Transports:** Both `AsyncioTcpTransport.send()` (bounded drop-on-full per-peer queues) and `AsyncioUdpTransport.send()` (non-blocking datagrams with automatic fragmentation/reassembly) never stall the leader actor on a dead or slow peer.
 - **Zero Runtime Dependencies:** Uses only the Python 3.12+ standard library at runtime. Dev tools (`pytest`, `pytest-asyncio`, `pytest-cov`, `hypothesis`, `mypy`, `ruff`) are dev-only.
-- **Network Security Note:** The built-in TCP and UDP transports do not currently perform TLS encryption or cryptographic peer authentication; deployments across untrusted networks should tunnel peer traffic over mTLS, WireGuard, or a private VPC/VPN.
+- **Network Security Note:** The built-in TCP and UDP transports send unencrypted JSON without cryptographic peer authentication; for untrusted networks, tunnel peer traffic over mTLS, WireGuard, Tailscale, or a private VPC/VPN.
 
 ## Development & Repo Examples
 
@@ -237,12 +241,14 @@ uv sync --python 3.12 --group dev
 ```
 
 ### Interactive CLI Demo
-Launch a live local 3-node (or 5-node) Raft + KV cluster with real TCP sockets and on-disk WAL files:
+Launch a live local Raft + KV cluster with real TCP or UDP sockets and on-disk WAL files:
 
 ```bash
+# Defaults (3 nodes, TCP transport, single-file WAL):
 .venv/bin/python examples/demo_cli.py
-# Optional flags (5 nodes, UDP transport, auto-compaction):
-.venv/bin/python examples/demo_cli.py --nodes 5 --transport udp --snapshot-threshold 20
+
+# Custom flags (5 nodes, UDP transport, segmented WAL, auto-compaction):
+.venv/bin/python examples/demo_cli.py --nodes 5 --transport udp --storage segmented --snapshot-threshold 20
 ```
 
 ### Multi-Process Cluster (3 Separate Terminals Locally)
@@ -281,7 +287,7 @@ Copy a `cluster.json` containing each host's LAN IP (instead of `127.0.0.1`) to 
 .venv/bin/python examples/kv_server.py --id n1 --cluster cluster.json \
   --raft-listen 0.0.0.0:7001 --client-listen 0.0.0.0:8001 --data-dir ./data/n1
 ```
-*(Note: the built-in TCP/UDP transports send unencrypted JSON — suitable for localhost, private LANs, or VPN/Tailscale overlays; add TLS before exposing across untrusted networks.)*
+*(See the Network Security Note under [Key Design Invariants](#key-design-invariants) before running across untrusted networks.)*
 
 ### Load & Latency Benchmark
 Measure write and ReadIndex read throughput (ops/sec) and p50/p95/p99 latency, or compare baseline (`pipeline=False, max_batch=1`) vs pipelined+batched side-by-side:
@@ -290,6 +296,7 @@ Measure write and ReadIndex read throughput (ops/sec) and p50/p95/p99 latency, o
 .venv/bin/python examples/benchmark.py --compare
 .venv/bin/python examples/benchmark.py --transport udp --ops 400 --concurrency 1,16,64
 .venv/bin/python examples/benchmark.py --compare --storage wal-fsync --ops 200 --concurrency 1,16,64
+.venv/bin/python examples/benchmark.py --storage segmented-fsync --ops 200 --concurrency 1,16,64
 ```
 
 ### KV Store Example (From Repo Root)
