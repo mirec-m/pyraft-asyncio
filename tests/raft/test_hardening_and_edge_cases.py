@@ -71,12 +71,12 @@ def _elect_leader(
     persisted: PersistedState | None = None,
     now_ms: int = 0,
 ) -> tuple[RaftCore, int]:
-    """Drive RaftCore cleanly into LEADER role via public events, returning (core, hb_timer_id)."""
+    """Drive RaftCore cleanly into LEADER role via public events, returning (core, hb_timer_gen)."""
     cfg = config if config is not None else RaftConfig(pre_vote=False)
     core = RaftCore(node_id, peers, config=cfg, persisted=persisted, rng=random.Random(1))
     s_eff = core.step(StartEvent(now_ms=now_ms))
-    elec_id = next(e.timer_id for e in s_eff if isinstance(e, ResetElectionTimerEffect))
-    effs = core.step(ElectionTimeoutEvent(now_ms=now_ms + 200, timer_id=elec_id))
+    elec_gen = next(e.timer_generation for e in s_eff if isinstance(e, ResetElectionTimerEffect))
+    effs = core.step(ElectionTimeoutEvent(now_ms=now_ms + 200, timer_generation=elec_gen))
     for peer in peers:
         if core.role is Role.LEADER:
             break
@@ -92,7 +92,7 @@ def _elect_leader(
             )
         )
     assert core.role is Role.LEADER
-    hb_id = next(e.timer_id for e in effs if isinstance(e, ResetHeartbeatTimerEffect))
+    hb_id = next(e.timer_generation for e in effs if isinstance(e, ResetHeartbeatTimerEffect))
     return core, hb_id
 
 
@@ -148,12 +148,12 @@ def test_check_quorum_grants_grace_window_to_newly_added_server() -> None:
     assert any(isinstance(e, SendRpcEffect) and e.peer_id == "n2" for e in effs)
 
     # Next heartbeat fires 5ms later before n2 can reply -> leader MUST stay leader!
-    hb_effs = leader.step(HeartbeatTimeoutEvent(now_ms=1005, timer_id=hb_id))
+    hb_effs = leader.step(HeartbeatTimeoutEvent(now_ms=1005, timer_generation=hb_id))
     assert leader.role is Role.LEADER
-    hb_id2 = next(e.timer_id for e in hb_effs if isinstance(e, ResetHeartbeatTimerEffect))
+    hb_id2 = next(e.timer_generation for e in hb_effs if isinstance(e, ResetHeartbeatTimerEffect))
 
     # After the full grace window (> 300ms) with no reply from n2, Check-Quorum steps down.
-    leader.step(HeartbeatTimeoutEvent(now_ms=1350, timer_id=hb_id2))
+    leader.step(HeartbeatTimeoutEvent(now_ms=1350, timer_generation=hb_id2))
     assert leader.status().role is Role.FOLLOWER
 
 
@@ -302,7 +302,7 @@ def test_stale_prevote_reply_from_earlier_term_ignored_and_never_bumps_term() ->
     """R1-PROTO-11 & R1-COMMENTS-7: Stale PreVote grants from old terms cannot trigger elections."""
     core = RaftCore("n1", ["n2", "n3"], config=RaftConfig(pre_vote=True), rng=random.Random(1))
     s_eff = core.step(StartEvent(now_ms=0))
-    t1 = next(e.timer_id for e in s_eff if isinstance(e, ResetElectionTimerEffect))
+    t1 = next(e.timer_generation for e in s_eff if isinstance(e, ResetElectionTimerEffect))
 
     # Advance to term 2 via leader heartbeat, then time out into PreVote probing term 3.
     hb_eff = core.step(
@@ -319,9 +319,9 @@ def test_stale_prevote_reply_from_earlier_term_ignored_and_never_bumps_term() ->
             ),
         )
     )
-    t2 = next(e.timer_id for e in hb_eff if isinstance(e, ResetElectionTimerEffect))
+    t2 = next(e.timer_generation for e in hb_eff if isinstance(e, ResetElectionTimerEffect))
     assert t2 != t1
-    core.step(ElectionTimeoutEvent(now_ms=500, timer_id=t2))
+    core.step(ElectionTimeoutEvent(now_ms=500, timer_generation=t2))
     assert core.pre_voting is True
     assert core.current_term == 2
 
@@ -878,7 +878,7 @@ def test_chunked_snapshot_survives_heartbeats_duplicate_acks_and_rejections() ->
     assert req1.offset == 32 and req1.data == b"B" * 32
 
     # Heartbeat fires while chunk 1 is in flight -> MUST resend offset=32 (NOT reset to 0!).
-    hb_eff = leader.step(HeartbeatTimeoutEvent(now_ms=260, timer_id=hb_id))
+    hb_eff = leader.step(HeartbeatTimeoutEvent(now_ms=260, timer_generation=hb_id))
     req1_retry = next(
         e.message
         for e in hb_eff

@@ -277,8 +277,10 @@ def test_higher_term_step_down_on_all_rpc_types() -> None:
             rng=random.Random(1),
         )
         start_eff = core.step(StartEvent(now_ms=0))
-        timer_id = next(e.timer_id for e in start_eff if isinstance(e, ResetElectionTimerEffect))
-        core.step(ElectionTimeoutEvent(now_ms=200, timer_id=timer_id))
+        timer_gen = next(
+            e.timer_generation for e in start_eff if isinstance(e, ResetElectionTimerEffect)
+        )
+        core.step(ElectionTimeoutEvent(now_ms=200, timer_generation=timer_gen))
         core.step(
             RpcReceivedEvent(
                 now_ms=205,
@@ -369,7 +371,9 @@ def test_stale_rpcs_duplicate_votes_and_stale_timers() -> None:
         rng=random.Random(1),
     )
     start_eff = core.step(StartEvent(now_ms=0))
-    old_timer = next(e.timer_id for e in start_eff if isinstance(e, ResetElectionTimerEffect))
+    old_timer = next(
+        e.timer_generation for e in start_eff if isinstance(e, ResetElectionTimerEffect)
+    )
 
     # Stale RequestVoteRequest rejected
     eff = core.step(
@@ -405,11 +409,11 @@ def test_stale_rpcs_duplicate_votes_and_stale_timers() -> None:
     )
 
     # Stale timer ignored
-    assert core.step(ElectionTimeoutEvent(now_ms=50, timer_id=old_timer - 1)) == []
-    assert core.step(HeartbeatTimeoutEvent(now_ms=50, timer_id=999)) == []
+    assert core.step(ElectionTimeoutEvent(now_ms=50, timer_generation=old_timer - 1)) == []
+    assert core.step(HeartbeatTimeoutEvent(now_ms=50, timer_generation=999)) == []
 
     # Start election in term 4
-    core.step(ElectionTimeoutEvent(now_ms=200, timer_id=old_timer))
+    core.step(ElectionTimeoutEvent(now_ms=200, timer_generation=old_timer))
     assert core.role is Role.CANDIDATE
     assert core.current_term == 4
 

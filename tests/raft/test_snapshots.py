@@ -496,8 +496,8 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
         persisted=PersistedState(HardState(current_term=2), ()),
     )
     s_eff = leader.step(StartEvent(now_ms=0))
-    t_id = next(e.timer_id for e in s_eff if isinstance(e, ResetElectionTimerEffect))
-    leader.step(ElectionTimeoutEvent(now_ms=200, timer_id=t_id))
+    t_gen = next(e.timer_generation for e in s_eff if isinstance(e, ResetElectionTimerEffect))
+    leader.step(ElectionTimeoutEvent(now_ms=200, timer_generation=t_gen))
     leader.step(
         RpcReceivedEvent(
             now_ms=205,

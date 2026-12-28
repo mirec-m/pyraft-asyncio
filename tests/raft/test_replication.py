@@ -58,8 +58,10 @@ def _make_leader_core(
         rng=random.Random(1),
     )
     start_eff = core.step(StartEvent(now_ms=0))
-    timer_id = next(e.timer_id for e in start_eff if isinstance(e, ResetElectionTimerEffect))
-    core.step(ElectionTimeoutEvent(now_ms=200, timer_id=timer_id))
+    timer_gen = next(
+        e.timer_generation for e in start_eff if isinstance(e, ResetElectionTimerEffect)
+    )
+    core.step(ElectionTimeoutEvent(now_ms=200, timer_generation=timer_gen))
     assert core.current_term == term
     last_idx = core.log[-1].index
     last_term = core.log[-1].term
@@ -216,8 +218,10 @@ def test_figure_7_log_divergence_convergence(label: str, follower_terms: list[in
         rng=random.Random(1),
     )
     start_effs = leader.step(StartEvent(now_ms=0))
-    elec_timer = next(e.timer_id for e in start_effs if isinstance(e, ResetElectionTimerEffect))
-    leader.step(ElectionTimeoutEvent(now_ms=200, timer_id=elec_timer))
+    elec_timer = next(
+        e.timer_generation for e in start_effs if isinstance(e, ResetElectionTimerEffect)
+    )
+    leader.step(ElectionTimeoutEvent(now_ms=200, timer_generation=elec_timer))
     leader_effects = leader.step(
         RpcReceivedEvent(
             now_ms=205,

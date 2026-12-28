@@ -188,10 +188,10 @@ class RaftCore:
         self._pre_votes_granted: set[NodeId] = set()
         self._snapshot_rx = _SnapshotReceiver(max_bytes=self._config.max_snapshot_bytes)
 
-        # Ever-increasing timer IDs (1, 2, 3...) so if an old, already-reset timer callback
-        # still fires late from the event queue, step() recognizes the old ID and ignores it.
-        self._election_timer_id: int = 0
-        self._heartbeat_timer_id: int = 0
+        # Ever-increasing timer generations (1, 2, 3...) so if an old, already-reset or cancelled
+        # timer callback fires late from the event queue, step() recognizes it and ignores it.
+        self._election_timer_generation: int = 0
+        self._heartbeat_timer_generation: int = 0
         # When we last heard from a valid leader (used by Pre-Vote §9.6 & §4.2.3 lease guard).
         self._last_leader_contact_ms: int | None = None
         self._recompute_config_from_log()
@@ -291,10 +291,10 @@ class RaftCore:
             case StartEvent():
                 self._arm_election_timer(ctx)
             case ElectionTimeoutEvent():
-                # Ignore old timer IDs, leader ticks, and non-voting/removed nodes (a node
-                # that is not in _voters must never start elections or bump cluster terms).
+                # Ignore stale timer generations, leader ticks, and non-voting/removed nodes (a
+                # node that is not in _voters must never start elections or bump cluster terms).
                 if (
-                    event.timer_id == self._election_timer_id
+                    event.timer_generation == self._election_timer_generation
                     and self._role is not Role.LEADER
                     and self._node_id in self._voters
                 ):
@@ -303,7 +303,10 @@ class RaftCore:
                     else:
                         self._start_election(event.now_ms, ctx)
             case HeartbeatTimeoutEvent():
-                if event.timer_id == self._heartbeat_timer_id and self._role is Role.LEADER:
+                if (
+                    event.timer_generation == self._heartbeat_timer_generation
+                    and self._role is Role.LEADER
+                ):
                     if self._check_quorum_lost(event.now_ms):
                         # Leader lost contact with a majority; step down quietly (§9.6).
                         self._become_follower(self._current_term, leader_id=None, ctx=ctx)
@@ -432,20 +435,20 @@ class RaftCore:
         )
 
     def _arm_election_timer(self, ctx: _StepContext) -> None:
-        self._election_timer_id += 1
+        self._election_timer_generation += 1
         ctx.emit(
             ResetElectionTimerEffect(
                 delay_ms=self._next_election_timeout_ms(),
-                timer_id=self._election_timer_id,
+                timer_generation=self._election_timer_generation,
             )
         )
 
     def _arm_heartbeat_timer(self, ctx: _StepContext) -> None:
-        self._heartbeat_timer_id += 1
+        self._heartbeat_timer_generation += 1
         ctx.emit(
             ResetHeartbeatTimerEffect(
                 delay_ms=self._config.heartbeat_interval_ms,
-                timer_id=self._heartbeat_timer_id,
+                timer_generation=self._heartbeat_timer_generation,
             )
         )
 
@@ -477,7 +480,7 @@ class RaftCore:
         self._leader = None
 
         if prev_leader is not None:
-            self._heartbeat_timer_id += 1
+            self._heartbeat_timer_generation += 1
             ctx.emit(CancelHeartbeatTimerEffect())
             for _, proposal_id in prev_leader.pending_proposals.values():
                 ctx.emit(
@@ -607,7 +610,7 @@ class RaftCore:
         if noop_appended:
             self._maybe_advance_commit_index(ctx)
 
-        self._election_timer_id += 1
+        self._election_timer_generation += 1
         ctx.emit(CancelElectionTimerEffect())
         self._send_append_entries_to_all(ctx)
         self._arm_heartbeat_timer(ctx)

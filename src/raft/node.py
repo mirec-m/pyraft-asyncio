@@ -473,14 +473,16 @@ class RaftNode(RaftNodeProtocol):
             self._heartbeat_timer.cancel()
             self._heartbeat_timer = None
 
-    def _fire_election_timeout(self, timer_id: int) -> None:
-        if self._running:
-            self._inbox.put_nowait(ElectionTimeoutEvent(now_ms=self._clock_ms(), timer_id=timer_id))
-
-    def _fire_heartbeat_timeout(self, timer_id: int) -> None:
+    def _fire_election_timeout(self, timer_generation: int) -> None:
         if self._running:
             self._inbox.put_nowait(
-                HeartbeatTimeoutEvent(now_ms=self._clock_ms(), timer_id=timer_id)
+                ElectionTimeoutEvent(now_ms=self._clock_ms(), timer_generation=timer_generation)
+            )
+
+    def _fire_heartbeat_timeout(self, timer_generation: int) -> None:
+        if self._running:
+            self._inbox.put_nowait(
+                HeartbeatTimeoutEvent(now_ms=self._clock_ms(), timer_generation=timer_generation)
             )
 
     def _fail_all_waiters(self, exc: BaseException) -> None:
@@ -636,7 +638,7 @@ class RaftNode(RaftNodeProtocol):
                                 self._election_timer = loop.call_later(
                                     effect.delay_ms / 1000.0,
                                     self._fire_election_timeout,
-                                    effect.timer_id,
+                                    effect.timer_generation,
                                 )
                         case CancelElectionTimerEffect():
                             self._cancel_election_timer()
@@ -646,7 +648,7 @@ class RaftNode(RaftNodeProtocol):
                                 self._heartbeat_timer = loop.call_later(
                                     effect.delay_ms / 1000.0,
                                     self._fire_heartbeat_timeout,
-                                    effect.timer_id,
+                                    effect.timer_generation,
                                 )
                         case CancelHeartbeatTimerEffect():
                             self._cancel_heartbeat_timer()

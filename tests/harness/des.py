@@ -429,11 +429,11 @@ class SimulatedCluster:
 
         # Ignore cancelled/stale timer events.
         if isinstance(raw_event, ElectionTimeoutEvent) and (
-            self._active_election_timer[target] != raw_event.timer_id
+            self._active_election_timer[target] != raw_event.timer_generation
         ):
             return True
         if isinstance(raw_event, HeartbeatTimeoutEvent) and (
-            self._active_heartbeat_timer[target] != raw_event.timer_id
+            self._active_heartbeat_timer[target] != raw_event.timer_generation
         ):
             return True
 
@@ -491,22 +491,26 @@ class SimulatedCluster:
                         effect.leader_id,
                     )
                 case ResetElectionTimerEffect():
-                    self._active_election_timer[target] = effect.timer_id
+                    self._active_election_timer[target] = effect.timer_generation
                     fire_at = self.now_ms + effect.delay_ms
                     self._schedule(
                         fire_at,
                         target,
-                        ElectionTimeoutEvent(now_ms=fire_at, timer_id=effect.timer_id),
+                        ElectionTimeoutEvent(
+                            now_ms=fire_at, timer_generation=effect.timer_generation
+                        ),
                     )
                 case CancelElectionTimerEffect():
                     self._active_election_timer[target] = None
                 case ResetHeartbeatTimerEffect():
-                    self._active_heartbeat_timer[target] = effect.timer_id
+                    self._active_heartbeat_timer[target] = effect.timer_generation
                     fire_at = self.now_ms + effect.delay_ms
                     self._schedule(
                         fire_at,
                         target,
-                        HeartbeatTimeoutEvent(now_ms=fire_at, timer_id=effect.timer_id),
+                        HeartbeatTimeoutEvent(
+                            now_ms=fire_at, timer_generation=effect.timer_generation
+                        ),
                     )
                 case CancelHeartbeatTimerEffect():
                     self._active_heartbeat_timer[target] = None

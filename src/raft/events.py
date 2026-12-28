@@ -116,18 +116,18 @@ class StartEvent:
 
 @dataclass(frozen=True, slots=True)
 class ElectionTimeoutEvent:
-    """Election timer expiration tagged with timer_id to ignore stale firings."""
+    """Election timer expiration tagged with timer_generation to ignore stale firings."""
 
     now_ms: int
-    timer_id: int
+    timer_generation: int
 
 
 @dataclass(frozen=True, slots=True)
 class HeartbeatTimeoutEvent:
-    """Leader heartbeat timer expiration tagged with timer_id to ignore stale firings."""
+    """Leader heartbeat timer expiration tagged with timer_generation to ignore stale firings."""
 
     now_ms: int
-    timer_id: int
+    timer_generation: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +222,7 @@ class ResetElectionTimerEffect:
     """Arm (or replace) the node's election timer."""
 
     delay_ms: int
-    timer_id: int
+    timer_generation: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,7 +235,7 @@ class ResetHeartbeatTimerEffect:
     """Arm (or replace) the leader's heartbeat timer."""
 
     delay_ms: int
-    timer_id: int
+    timer_generation: int
 
 
 @dataclass(frozen=True, slots=True)

@@ -57,7 +57,7 @@ def _elect_leader_core(
     )
     core = RaftCore("n1", ["n2", "n3"], config=cfg, rng=random.Random(1))
     core.step(StartEvent(now_ms=0))
-    core.step(ElectionTimeoutEvent(now_ms=200, timer_id=1))
+    core.step(ElectionTimeoutEvent(now_ms=200, timer_generation=1))
     core.step(
         RpcReceivedEvent(
             now_ms=210,
@@ -118,7 +118,7 @@ def test_client_proposal_batch_event_single_persist_and_rpc() -> None:
     # Single-node cluster commits the entire batch immediately in one step.
     solo = RaftCore("n1", [], config=RaftConfig(pre_vote=False), rng=random.Random(1))
     solo.step(StartEvent(now_ms=0))
-    solo.step(ElectionTimeoutEvent(now_ms=200, timer_id=1))
+    solo.step(ElectionTimeoutEvent(now_ms=200, timer_generation=1))
     solo_effs = solo.step(ClientProposalBatchEvent(now_ms=210, proposals=((1, b"a"), (2, b"b"))))
     committed = [e for e in solo_effs if isinstance(e, ProposalCommittedEffect)]
     assert [(c.proposal_id, c.index) for c in committed] == [(1, 2), (2, 3)]
@@ -287,7 +287,7 @@ def test_max_inflight_window_caps_and_refills_on_ack() -> None:
     assert read_reqs[0].entries == ()
     assert read_reqs[0].heartbeat_ctx > 0
 
-    hb_effs = leader.step(HeartbeatTimeoutEvent(now_ms=260, timer_id=1))
+    hb_effs = leader.step(HeartbeatTimeoutEvent(now_ms=260, timer_generation=1))
     hb_reqs = _ae_to(hb_effs, "n2")
     assert len(hb_reqs) == 1
     assert hb_reqs[0].entries == ()
