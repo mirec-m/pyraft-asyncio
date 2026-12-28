@@ -1,5 +1,7 @@
 # pyraft-asyncio
 
+[![CI](https://github.com/mirec-m/pyraft-asyncio/actions/workflows/ci.yml/badge.svg)](https://github.com/mirec-m/pyraft-asyncio/actions/workflows/ci.yml)
+
 A standard-compliant, zero-runtime-dependency **Python 3.12+ `asyncio` Raft** consensus library built with a **sans-I/O core**, atomic CRC32 single-file and segmented WAL storage, TCP and UDP transports, a deterministic Discrete-Event Simulator (DES), and a linearizable replicated Key-Value Store sample application.
 
 ## Installation

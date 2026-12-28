@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint-and-typecheck:
+    name: Lint & Type Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Check formatting (ruff format)
+        run: uv run ruff format --check src examples tests
+
+      - name: Run linter (ruff check)
+        run: uv run ruff check src examples tests
+
+      - name: Run strict type checker (mypy)
+        run: uv run mypy src examples tests
+
+  test:
+    name: Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Run test suite with branch coverage
+        run: uv run pytest --cov=kv_app --cov=raft --cov-branch --cov-report=term-missing -v
+
+  package:
+    name: Build & Verify Wheel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Build sdist and wheel
+        run: uv build --out-dir dist
+
+      - name: Verify wheel contents and clean install
+        run: |
+          python - <<'PY'
+          import pathlib, zipfile
+
+          wheels = list(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          assert "raft/__init__.py" in names, "Missing raft package in wheel"
+          assert "raft/py.typed" in names, "Missing PEP 561 py.typed marker in wheel"
+          assert not any(n.startswith("kv_app/") for n in names), "Examples must not ship in wheel"
+          assert any(n.endswith("licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
+          print(f"Verified wheel {wheels[0].name} ({len(names)} files)")
+          PY
+          uv venv /tmp/wheel-smoke
+          uv pip install --python /tmp/wheel-smoke/bin/python dist/*.whl
+          /tmp/wheel-smoke/bin/python -c "import raft; assert hasattr(raft, 'RaftNode') and hasattr(raft, 'AsyncioUdpTransport') and hasattr(raft, 'SegmentedWalStorage'); print('Clean wheel import OK')"
