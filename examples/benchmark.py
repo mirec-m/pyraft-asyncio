@@ -8,9 +8,26 @@ Run directly from the repository root:
     .venv/bin/python examples/benchmark.py --storage wal-fsync --ops 200 --concurrency 1,16
     .venv/bin/python examples/benchmark.py --storage segmented-fsync --ops 200 --concurrency 1,16
 
-Measures throughput (ops/sec) and p50 / p95 / p99 latencies (ms) across a live local TCP or
-UDP Raft cluster. Use ``--compare`` to benchmark baseline (``pipeline=False, max_batch=1``)
-against pipelined + batched (``pipeline=True, max_batch=64``) back-to-back.
+What this benchmark measures:
+- **Writes (``kv_put``)**: End-to-end replicated writes through ``KVClient.put``
+  across ``N`` concurrent client sessions (encoding -> Raft proposal -> log
+  replication + storage persistence -> commit -> state machine apply -> reply).
+- **Linearizable reads (``kv_get(ReadIndex)``)**: End-to-end ``KVClient.get``
+  calls exercising Raft's ``read_barrier()`` quorum heartbeat check without
+  appending to the Raft log.
+- **Throughput & tail latency**: Reports ops/sec alongside p50 (median), p95,
+  and p99 per-operation latencies in milliseconds, plus any dropped RPCs.
+
+Comparing modes:
+- ``--compare`` runs two full passes back-to-back:
+  1. **Baseline** (``pipeline=False, max_batch=1``): leader sends one
+     ``AppendEntries`` at a time per follower and proposes one write per batch.
+  2. **Optimized** (``pipeline=True, max_batch=64``): leader keeps multiple
+     ``AppendEntries`` RPCs in flight (pipelining) and coalesces concurrent
+     writes into group-commit batches (amortizing network RTTs and ``fsync``).
+- ``--storage`` lets you compare pure RAM (``memory``), a single-file WAL
+  (``wal-nofsync`` / ``wal-fsync``), and a rotating segmented WAL
+  (``segmented-nofsync`` / ``segmented-fsync``).
 """
 
 from __future__ import annotations
@@ -45,6 +62,8 @@ from raft import (  # noqa: E402
 )
 from raft.interfaces import Storage  # noqa: E402
 
+# Storage backends ordered roughly from fastest (in-memory upper bound) to
+# durable disk-backed WALs (fsync flushes every append/vote to disk).
 StorageMode = Literal["memory", "wal-nofsync", "wal-fsync", "segmented-nofsync", "segmented-fsync"]
 TransportMode = Literal["tcp", "udp"]
 BenchTransport = AsyncioTcpTransport | AsyncioUdpTransport
@@ -52,7 +71,7 @@ BenchTransport = AsyncioTcpTransport | AsyncioUdpTransport
 
 @dataclass(frozen=True, slots=True)
 class BenchResult:
-    """Summary metrics for a single benchmark scenario."""
+    """Summary metrics for a single benchmark scenario (one workload at one concurrency)."""
 
     name: str
     concurrency: int
@@ -66,6 +85,7 @@ class BenchResult:
 
 
 def _percentile(sorted_values: list[float], pct: float) -> float:
+    """Compute the nearest-rank percentile (e.g., 50/95/99) from a sorted list."""
     if not sorted_values:
         return 0.0
     idx = math.ceil((pct / 100.0) * len(sorted_values)) - 1
@@ -80,6 +100,7 @@ def _summarize(
     elapsed_s: float,
     dropped_rpcs: int,
 ) -> BenchResult:
+    """Aggregate raw per-operation latencies and wall-clock elapsed time into a BenchResult."""
     ordered = sorted(latencies_ms)
     ops = len(ordered)
     ops_per_sec = ops / elapsed_s if elapsed_s > 0 else 0.0
@@ -97,7 +118,13 @@ def _summarize(
 
 
 class _BenchCluster:
-    """Self-contained local TCP Raft cluster for repeatable load tests."""
+    """Self-contained local loopback Raft cluster (TCP or UDP) for repeatable load tests.
+
+    Spins up ``num_nodes`` full ``RaftNode`` + ``KVNode`` instances on ephemeral
+    localhost ports (``127.0.0.1:0``), wires their peer tables together, waits
+    for a leader to be elected, and tears down sockets and temp WAL directories
+    cleanly after each concurrency level so runs do not interfere with each other.
+    """
 
     def __init__(
         self,
@@ -121,9 +148,12 @@ class _BenchCluster:
         self.kv_nodes: dict[NodeId, KVNode] = {}
 
     async def start(self) -> NodeId:
+        """Start transports, storages, and RaftNodes, then wait for an elected leader."""
         if self.storage_mode != "memory":
             self._tmp_dir = Path(tempfile.mkdtemp(prefix="pyraft-bench-"))
 
+        # Phase 1: Bind every node's transport to port 0 so the OS assigns a
+        # free loopback port with no port-collision flakes between runs.
         for nid in self.node_ids:
             transport: BenchTransport
             if self.transport_mode == "udp":
@@ -145,11 +175,15 @@ class _BenchCluster:
             await transport.start()
             self.transports[nid] = transport
 
+        # Phase 2: Now that every transport has a bound port, populate each
+        # node's peer address table so they can exchange Raft RPCs.
         for nid, transport in self.transports.items():
             for peer_id, peer_t in self.transports.items():
                 if peer_id != nid:
                     transport.update_peer_addr(peer_id, ("127.0.0.1", peer_t.bound_port))
 
+        # Phase 3: Create each node's configured Storage backend, KVStateMachine,
+        # RaftNode, and KVNode wrapper, then start the Raft event loops.
         for nid in self.node_ids:
             storage: Storage
             if self.storage_mode == "memory":
@@ -182,7 +216,8 @@ class _BenchCluster:
             self.raft_nodes[nid] = rn
             self.kv_nodes[nid] = KVNode(nid, rn, sm)
 
-        # Wait for a leader to finish its election + initial NOOP commit.
+        # Wait for a leader to finish its election + initial NOOP commit
+        # (commit_index >= 1 ensures ReadIndex barriers can be served immediately).
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             for nid, rn in self.raft_nodes.items():
@@ -193,9 +228,11 @@ class _BenchCluster:
         raise RuntimeError("Benchmark cluster failed to elect a leader within 5s")
 
     def total_dropped_rpcs(self) -> int:
+        """Sum RPCs dropped due to transport queue overflow across all cluster nodes."""
         return sum(t.dropped_count for t in self.transports.values())
 
     async def stop(self) -> None:
+        """Gracefully stop Raft nodes, transports, and storage, and delete temp WAL files."""
         for rn in self.raft_nodes.values():
             await rn.stop()
         for t in self.transports.values():
@@ -213,7 +250,12 @@ async def run_kv_write_bench(
     concurrency: int,
     payload_bytes: int,
 ) -> BenchResult:
-    """Run ``ops`` replicated KV puts across ``concurrency`` independent client sessions."""
+    """Run ``ops`` replicated KV puts across ``concurrency`` independent client sessions.
+
+    Each worker gets its own ``KVClient`` (distinct ``client_id`` and
+    ``_mutation_lock``) so ``concurrency`` writes can genuinely be in flight at
+    once, allowing Raft's batching and pipelining to kick in.
+    """
     payload = b"x" * payload_bytes
     clients = [
         KVClient(cluster.kv_nodes, max_retries=10, retry_delay=0.02, request_timeout=5.0)
@@ -223,6 +265,7 @@ async def run_kv_write_bench(
     await asyncio.gather(*(c.put(f"warmup-{i}", payload) for i, c in enumerate(clients)))
 
     latencies_ms: list[float] = []
+    # Shared work counter: workers pull operation IDs until all ``ops`` are claimed.
     next_op = 0
     dropped_before = cluster.total_dropped_rpcs()
 
@@ -235,6 +278,8 @@ async def run_kv_write_bench(
             op_id = next_op
             next_op += 1
             t0 = time.perf_counter()
+            # Cycle across 128 keys to keep the in-memory store small while
+            # exercising overwrites and version allocation.
             await client.put(f"k-{op_id % 128}", payload)
             latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 
@@ -251,8 +296,13 @@ async def run_read_index_bench(
     ops: int,
     concurrency: int,
 ) -> BenchResult:
-    """Run ``ops`` linearizable KV gets (ReadIndex) across ``concurrency`` tasks."""
+    """Run ``ops`` linearizable KV gets (ReadIndex) across ``concurrency`` tasks.
+
+    Unlike writes, ``KVClient.get()`` does not acquire ``_mutation_lock``, so a
+    single shared client can issue ``concurrency`` parallel ReadIndex reads.
+    """
     client = KVClient(cluster.kv_nodes, max_retries=10, retry_delay=0.02, request_timeout=5.0)
+    # Seed the target key and warm up the client's leader hint before timing.
     await client.put("bench-read-key", b"value")
 
     latencies_ms: list[float] = []
@@ -287,6 +337,11 @@ async def run_suite(
     config: RaftConfig,
     transport_mode: TransportMode = "tcp",
 ) -> list[BenchResult]:
+    """Run write and ReadIndex benchmarks across every requested concurrency level.
+
+    Creates a fresh ``_BenchCluster`` per concurrency level so log length and
+    prior traffic from earlier runs do not bias later measurements.
+    """
     results: list[BenchResult] = []
     for conc in concurrencies:
         cluster = _BenchCluster(
@@ -318,6 +373,7 @@ async def run_suite(
 
 
 def format_results(title: str, results: list[BenchResult]) -> str:
+    """Format a list of BenchResults as an aligned ASCII metrics table."""
     header = (
         f"{'WORKLOAD':<19} {'CONC':>4} {'OPS':>5} {'TIME(s)':>7} "
         f"{'OPS/SEC':>9} {'P50(ms)':>8} {'P95(ms)':>8} {'P99(ms)':>8} {'DROPS':>5}"
@@ -355,6 +411,7 @@ def format_comparison(
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI flags controlling cluster size, transport, storage, and Raft tuning."""
     parser = argparse.ArgumentParser(description="Load & latency benchmark for pyraft-asyncio.")
     parser.add_argument("--nodes", type=int, default=3, help="Cluster size (default: 3).")
     parser.add_argument(
@@ -414,10 +471,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> None:
+    """CLI entry point: run a single benchmark suite or a baseline-vs-optimized comparison."""
     args = _parse_args(argv)
     concurrencies = [int(x.strip()) for x in args.concurrency.split(",") if x.strip()]
 
     if args.compare:
+        # Baseline: stop-and-wait replication (1 AppendEntries in flight per peer)
+        # and no proposal batching (each write commits individually).
         base_cfg = RaftConfig(
             heartbeat_interval_ms=50,
             election_timeout_min_ms=200,
@@ -425,6 +485,8 @@ def main(argv: list[str] | None = None) -> None:
             pipeline=False,
             max_batch_size=1,
         )
+        # Optimized: pipelined AppendEntries plus group-commit batching so high
+        # concurrency amortizes both network round-trips and disk fsyncs.
         opt_cfg = RaftConfig(
             heartbeat_interval_ms=50,
             election_timeout_min_ms=200,

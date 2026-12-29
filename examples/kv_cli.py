@@ -1,7 +1,9 @@
 """Standalone remote CLI & interactive shell for multi-process / multi-machine Raft KV clusters.
 
-Connects to ``examples/kv_server.py`` nodes over HTTP/JSON, follows leader redirects
-automatically, and maintains a client session ID + sequence number for at-most-once writes.
+Connects to ``examples/kv_server.py`` nodes over HTTP/JSON, discovers the
+leader and follows HTTP 421 leader redirects automatically, and preserves a
+client session ID + sequence number across retries for safe at-most-once
+writes.
 
 Examples:
     # Interactive REPL against 3 local processes:
@@ -27,6 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+# Allow running directly via `python examples/kv_cli.py` without setting PYTHONPATH.
 _EXAMPLES_DIR = str(Path(__file__).resolve().parent)
 if _EXAMPLES_DIR not in sys.path:
     sys.path.insert(0, _EXAMPLES_DIR)
@@ -45,7 +48,20 @@ class RemoteClusterError(RuntimeError):
 
 
 class RemoteKVClient:
-    """Async HTTP/JSON client with leader redirect tracking, retries, and session dedup."""
+    """Async HTTP/JSON client with leader redirect tracking, retries, and session dedup.
+
+    How reliability works on the client side:
+    1. Leader discovery: remembers the last known leader in ``_leader_hint``;
+       when no hint is known, round-robins across ``self.nodes``.
+    2. Automatic redirect following: if a node replies with HTTP 421
+       Misdirected Request, the client updates ``_leader_hint`` (and learns any
+       new ``leader_client_addr``) and retries against the leader.
+    3. Idempotent retries: every write (``put``, ``delete``, ``cas``) allocates
+       one ``seq_num`` *before* entering the retry loop and sends the same
+       ``(client_id, seq_num)`` on every attempt. If a write commits right as
+       the old leader crashes and the client retries on the new leader, the
+       state machine deduplicates the retry and returns the cached result.
+    """
 
     def __init__(
         self,
@@ -56,9 +72,11 @@ class RemoteKVClient:
         retry_delay: float = 0.1,
         timeout: float = 3.0,
     ) -> None:
+        """Initialize the remote client with initial node HTTP addresses and retry policy."""
         if not nodes:
             raise ValueError("nodes must be non-empty")
         self.nodes: dict[str, tuple[str, int]] = dict(nodes)
+        # Unique session identifier shared across all writes from this client instance.
         self.client_id = client_id or str(uuid.uuid4())
         self._max_retries = max_retries
         self._retry_delay = retry_delay
@@ -68,10 +86,12 @@ class RemoteKVClient:
         self._seq_num: int = 0
 
     def _next_seq(self) -> int:
+        """Allocate the next monotonically increasing sequence number for a new write."""
         self._seq_num += 1
         return self._seq_num
 
     def _pick_node(self) -> str:
+        """Select the cached leader hint if available, otherwise round-robin across nodes."""
         if self._leader_hint is not None and self._leader_hint in self.nodes:
             return self._leader_hint
         keys = list(self.nodes.keys())
@@ -80,6 +100,7 @@ class RemoteKVClient:
         return chosen
 
     def _learn_peers(self, raw_peers: Any) -> None:
+        """Merge any newly discovered node HTTP addresses from server responses into ``nodes``."""
         if not isinstance(raw_peers, dict):
             return
         for nid, info in raw_peers.items():
@@ -93,6 +114,16 @@ class RemoteKVClient:
         path: str,
         body: Mapping[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]]:
+        """Send an HTTP request to the Raft leader, following redirects and retrying failures.
+
+        Handles three transient failure classes transparently:
+        - Connection/timeout errors: clears a stale ``_leader_hint`` and tries
+          the next node (important when the leader process crashes).
+        - HTTP 421 Misdirected Request: adopts the server's ``leader_id`` and
+          ``leader_client_addr`` hint and immediately retries against it.
+        - HTTP 503 Service Unavailable: clears the hint and waits briefly for a
+          new leader election or quorum recovery.
+        """
         last_err: str = "no nodes reachable"
         attempts = self._max_retries + 1
         for attempt in range(attempts):
@@ -115,6 +146,7 @@ class RemoteKVClient:
                 continue
 
             if code == 421:
+                # Non-leader redirect: learn the leader's address if provided and retry there.
                 last_err = str(resp.get("error", "not_leader"))
                 leader_id = resp.get("leader_id")
                 leader_addr = resp.get("leader_client_addr")
@@ -133,6 +165,7 @@ class RemoteKVClient:
                 continue
 
             if code == 503:
+                # Proposal timed out or node is stopping; drop hint and retry after backoff.
                 last_err = str(resp.get("error", "service unavailable"))
                 if self._leader_hint == node_id:
                     self._leader_hint = None
@@ -140,6 +173,7 @@ class RemoteKVClient:
                     await asyncio.sleep(self._retry_delay)
                 continue
 
+            # Request reached the leader (even for app-level statuses like 404 or 409).
             self._leader_hint = node_id
             self._learn_peers(resp.get("peers"))
             return code, resp
@@ -147,6 +181,8 @@ class RemoteKVClient:
         raise RemoteClusterError(f"Cluster unavailable after {attempts} attempts: {last_err}")
 
     async def put(self, key: str, value: str) -> dict[str, Any]:
+        """Store ``value`` under ``key`` via Raft with an idempotent client sequence number."""
+        # Allocate seq_num once before _request_leader so all retries share the same ID.
         seq = self._next_seq()
         code, resp = await self._request_leader(
             "PUT",
@@ -158,6 +194,7 @@ class RemoteKVClient:
         return resp
 
     async def get(self, key: str) -> dict[str, Any] | None:
+        """Perform a linearizable read of ``key`` via the leader, returning ``None`` if absent."""
         code, resp = await self._request_leader("GET", f"/kv/{quote(key, safe='')}")
         if code == 404:
             return None
@@ -166,6 +203,7 @@ class RemoteKVClient:
         return resp
 
     async def delete(self, key: str) -> dict[str, Any]:
+        """Delete ``key`` via Raft with an idempotent client sequence number."""
         seq = self._next_seq()
         code, resp = await self._request_leader(
             "DELETE",
@@ -177,6 +215,12 @@ class RemoteKVClient:
         return resp
 
     async def cas(self, key: str, expected_version: int | None, value: str) -> dict[str, Any]:
+        """Atomically set ``key`` to ``value`` only if its version matches ``expected_version``.
+
+        Pass ``expected_version=None`` for create-if-absent semantics. Preserves
+        ``seq_num`` across retries so a retry after failover never fails a CAS
+        that actually succeeded on the first attempt.
+        """
         seq = self._next_seq()
         code, resp = await self._request_leader(
             "POST",
@@ -193,6 +237,10 @@ class RemoteKVClient:
         return resp
 
     async def add_node(self, node_id: str, raft_addr: str, client_addr: str) -> dict[str, Any]:
+        """Ask the leader to propagate a joining node's addresses and add it as a voter.
+
+        The target node should already be running with ``kv_server.py --join``.
+        """
         code, resp = await self._request_leader(
             "POST",
             "/cluster/add",
@@ -203,6 +251,7 @@ class RemoteKVClient:
         return resp
 
     async def remove_node(self, node_id: str) -> dict[str, Any]:
+        """Ask the leader to remove ``node_id`` from the Raft voting configuration."""
         code, resp = await self._request_leader(
             "POST",
             "/cluster/remove",
@@ -213,7 +262,11 @@ class RemoteKVClient:
         return resp
 
     async def cluster_status(self) -> dict[str, dict[str, Any] | None]:
-        """Query GET /status on every known node in parallel (None if unreachable)."""
+        """Query GET /status on every known node in parallel (None if unreachable).
+
+        Also refreshes ``_leader_hint`` and learns any newly added peers from
+        the ``peers`` directory included in each node's response.
+        """
 
         async def _probe(nid: str, addr: tuple[str, int]) -> tuple[str, dict[str, Any] | None]:
             try:
@@ -231,6 +284,7 @@ class RemoteKVClient:
         return dict(pairs)
 
     async def node_keys(self, node_id: str | None = None) -> dict[str, Any]:
+        """Fetch local KV entries from a specific node, or from the leader if omitted."""
         if node_id is None:
             code, resp = await self._request_leader("GET", "/keys")
             if code != 200:
@@ -248,6 +302,7 @@ class RemoteKVClient:
         return resp
 
     async def snapshot(self, node_id: str | None = None) -> dict[str, dict[str, Any] | str]:
+        """Trigger ``POST /admin/snapshot`` on one node or sequentially on all known nodes."""
         targets = [node_id] if node_id is not None else list(self.nodes.keys())
         out: dict[str, dict[str, Any] | str] = {}
         for nid in targets:
@@ -289,6 +344,7 @@ HELP_TEXT = """Available commands:
 
 
 def format_cluster_status(statuses: Mapping[str, dict[str, Any] | None]) -> str:
+    """Format per-node ``/status`` JSON payloads into an aligned terminal table."""
     header = (
         f"{'NODE':<6} {'STATE':<7} {'ROLE':<9} {'TERM':>4} {'LEADER':<6} "
         f"{'COMMIT':>6} {'APPLIED':>7} {'LOG':>5} {'SNAP':>5} {'WAL_B':>7}  VOTERS"
@@ -318,10 +374,12 @@ class RemoteShell:
     """Command dispatcher for RemoteKVClient (used by both REPL and one-shot mode)."""
 
     def __init__(self, client: RemoteKVClient) -> None:
+        """Bind the shell to a ``RemoteKVClient`` instance."""
         self.client = client
         self.should_exit = False
 
     async def execute_parts(self, parts: list[str]) -> str:
+        """Execute an already-tokenized command (used directly by CLI one-shot mode)."""
         if not parts:
             return ""
         cmd = parts[0].lower()
@@ -332,6 +390,7 @@ class RemoteShell:
             return f"Error: {exc}"
 
     async def execute_line(self, line: str) -> str:
+        """Tokenize one interactive REPL input line with ``shlex.split`` and run it."""
         stripped = line.strip()
         if not stripped:
             return ""
@@ -342,6 +401,7 @@ class RemoteShell:
         return await self.execute_parts(parts)
 
     async def _dispatch(self, cmd: str, args: list[str]) -> str:
+        """Map a command name and arguments to the corresponding ``RemoteKVClient`` call."""
         if cmd in ("help", "?"):
             return HELP_TEXT
         if cmd in ("quit", "exit"):
@@ -428,6 +488,7 @@ class RemoteShell:
 
 
 async def _run_repl(client: RemoteKVClient) -> None:
+    """Run the interactive remote REPL, keeping the cached leader ID in the prompt."""
     # Enable arrow-up/down command history and line editing on POSIX terminals (stdlib).
     with contextlib.suppress(ImportError):
         import readline  # noqa: F401
@@ -438,6 +499,7 @@ async def _run_repl(client: RemoteKVClient) -> None:
     while not shell.should_exit:
         prompt = f"raft-cli({client._leader_hint or '?'})> "
         try:
+            # Run blocking stdin read on a worker thread so asyncio stays responsive.
             line = await asyncio.to_thread(input, prompt)
         except (EOFError, KeyboardInterrupt):
             print()
@@ -448,6 +510,7 @@ async def _run_repl(client: RemoteKVClient) -> None:
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse ``--cluster`` / ``--nodes`` connection targets and optional one-shot command."""
     parser = argparse.ArgumentParser(description="Remote CLI for pyraft-asyncio KV servers.")
     parser.add_argument(
         "--cluster",
@@ -469,6 +532,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> None:
+    """CLI entry point: build ``RemoteKVClient`` and run either one-shot or REPL mode."""
     args = _parse_args(argv)
     nodes: dict[str, tuple[str, int]] = {}
     if args.cluster is not None:
@@ -482,6 +546,7 @@ def main(argv: list[str] | None = None) -> None:
 
     client = RemoteKVClient(nodes)
     if args.command:
+        # One-shot mode: execute the trailing CLI arguments once and exit.
         shell = RemoteShell(client)
         out = asyncio.run(shell.execute_parts(args.command))
         if out:

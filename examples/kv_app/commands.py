@@ -1,4 +1,18 @@
-"""KV store command/result types, validation rules, and strict JSON/base64 codec."""
+"""KV store command/result types, validation rules, and strict JSON/base64 codec.
+
+Why does a Raft application need a strict, deterministic codec?
+Raft treats every log entry as opaque ``bytes`` and replicates those exact bytes
+to every node in the cluster. Each replica independently decodes and applies the
+committed entry to its own state machine (including after restarts or crash
+recovery). Because every node must reach the exact same state:
+
+- Encoding is canonical (``sort_keys=True``, compact separators) so identical
+  commands produce identical byte sequences.
+- Arbitrary binary values are base64-encoded so JSON stays strictly UTF-8 safe.
+- Decoding enforces exact field names and strict Python types (for example,
+  rejecting ``True`` where an ``int`` is expected) so corrupted or unexpected
+  payloads fail loudly with ``CodecError`` instead of silently diverging.
+"""
 
 from __future__ import annotations
 
@@ -10,12 +24,19 @@ from typing import Any
 
 from kv_app.errors import CodecError, InvalidKeyError, InvalidValueError
 
+# Upper bounds keep individual Raft log entries reasonably sized so one huge
+# write cannot starve heartbeats or blow out memory/WAL buffers.
 MAX_KEY_BYTES = 256
 MAX_VALUE_BYTES = 64 * 1024
 
 
 def _is_strict_int(value: Any) -> bool:
-    """Return True iff value is an int and NOT a bool."""
+    """Return True iff value is an int and NOT a bool.
+
+    In Python, ``bool`` subclasses ``int`` (so ``isinstance(True, int)`` is
+    True). Checking exact ``type(value) is int`` prevents booleans from
+    sneaking into version numbers or sequence numbers.
+    """
     return type(value) is int
 
 
@@ -28,6 +49,8 @@ def validate_key(key: str) -> None:
     if "\x00" in key:
         raise InvalidKeyError("Key must not contain NUL bytes")
     try:
+        # Measure the UTF-8 byte length rather than character count because
+        # multi-byte characters take more space in the replicated log.
         encoded = key.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise InvalidKeyError("Key must be valid UTF-8") from exc
@@ -44,7 +67,12 @@ def validate_value(value: bytes) -> None:
 
 
 def validate_session(client_id: str, seq_num: int) -> None:
-    """Validate client session identifier and strictly positive sequence number."""
+    """Validate client session identifier and strictly positive sequence number.
+
+    Every mutating command carries ``(client_id, seq_num)`` so the state
+    machine can recognize and deduplicate retries if a client loses contact
+    with the leader mid-request. Sequence numbers start at 1.
+    """
     if not isinstance(client_id, str) or not client_id:
         raise ValueError("client_id must be a non-empty str")
     if not _is_strict_int(seq_num) or seq_num < 1:
@@ -52,7 +80,11 @@ def validate_session(client_id: str, seq_num: int) -> None:
 
 
 def validate_expected_version(expected_version: int | None) -> None:
-    """Validate CAS expected_version is None or a positive strict int."""
+    """Validate CAS expected_version is None or a positive strict int.
+
+    ``None`` means "only create the key if it does not currently exist"; a
+    positive integer means "only update the key if its version still matches".
+    """
     if expected_version is not None and (
         not _is_strict_int(expected_version) or expected_version < 1
     ):
@@ -67,7 +99,12 @@ def validate_version(version: int) -> None:
 
 @dataclass(frozen=True, slots=True)
 class PutCommand:
-    """Set key to value unconditionally."""
+    """Unconditionally set ``key`` to ``value`` and assign a fresh version.
+
+    Frozen dataclasses keep commands immutable once validated, and every
+    mutating command carries ``client_id`` + ``seq_num`` for at-most-once
+    deduplication on retry.
+    """
 
     key: str
     value: bytes
@@ -82,7 +119,7 @@ class PutCommand:
 
 @dataclass(frozen=True, slots=True)
 class DeleteCommand:
-    """Delete key if present."""
+    """Delete ``key`` if it currently exists (no-op if absent)."""
 
     key: str
     client_id: str
@@ -95,7 +132,15 @@ class DeleteCommand:
 
 @dataclass(frozen=True, slots=True)
 class CasCommand:
-    """Conditionally set key to new_value iff current version matches expected_version."""
+    """Conditionally set ``key`` to ``new_value`` iff its version matches ``expected_version``.
+
+    Compare-And-Swap (CAS) enables optimistic concurrency control without
+    distributed locks:
+    - ``expected_version=None`` succeeds only when ``key`` does not exist
+      (atomic create-if-absent).
+    - ``expected_version=v`` succeeds only when ``key`` exists with
+      ``current.version == v`` (atomic update-if-unchanged).
+    """
 
     key: str
     expected_version: int | None
@@ -110,12 +155,19 @@ class CasCommand:
         validate_session(self.client_id, self.seq_num)
 
 
+# Union of all replicated write commands accepted by KVStateMachine.apply().
 KVCommand = PutCommand | DeleteCommand | CasCommand
 
 
 @dataclass(frozen=True, slots=True)
 class VersionedValue:
-    """Stored value paired with its monotonically increasing version."""
+    """Stored value paired with its monotonically increasing version.
+
+    Every successful ``PutCommand`` or ``CasCommand`` allocates the next
+    strictly increasing integer version in the state machine. Even if a key is
+    overwritten with the same bytes or deleted and recreated, its new version
+    is guaranteed to be strictly higher, avoiding the CAS ABA problem.
+    """
 
     value: bytes
     version: int
@@ -127,7 +179,7 @@ class VersionedValue:
 
 @dataclass(frozen=True, slots=True)
 class PutResult:
-    """Result of applying a PutCommand."""
+    """Result of applying a PutCommand (prior value if any, plus new version)."""
 
     previous: VersionedValue | None
     version: int
@@ -138,7 +190,7 @@ class PutResult:
 
 @dataclass(frozen=True, slots=True)
 class DeleteResult:
-    """Result of applying a DeleteCommand."""
+    """Result of applying a DeleteCommand (whether the key existed and its old value)."""
 
     existed: bool
     previous: VersionedValue | None
@@ -146,7 +198,12 @@ class DeleteResult:
 
 @dataclass(frozen=True, slots=True)
 class CasResult:
-    """Result of applying a CasCommand."""
+    """Result of applying a CasCommand.
+
+    ``swapped`` is True if the write succeeded; ``current`` always reports the
+    key's state immediately after the command ran (the newly written value on
+    success, or the conflicting existing value / ``None`` on failure).
+    """
 
     swapped: bool
     current: VersionedValue | None
@@ -154,7 +211,12 @@ class CasResult:
 
 @dataclass(frozen=True, slots=True)
 class StaleRequestResult:
-    """Returned when a command's seq_num is older than the client's last applied seq_num."""
+    """Returned when a command's seq_num is older than the client's last applied seq_num.
+
+    Rather than raising inside ``StateMachine.apply()`` (which would abort log
+    replay on every replica), the state machine encodes this typed result and
+    lets the server layer convert it into ``StaleSequenceError`` for the caller.
+    """
 
     client_id: str
     seq_num: int
@@ -166,14 +228,21 @@ class StaleRequestResult:
             raise ValueError("last_applied_seq must be a strict int >= seq_num")
 
 
+# Union of all serialized results returned by KVStateMachine.apply().
 KVResult = PutResult | DeleteResult | CasResult | StaleRequestResult
 
 
 def _b64encode_bytes(data: bytes) -> str:
+    """Encode raw bytes to an ASCII base64 string for safe embedding in JSON."""
     return base64.b64encode(data).decode("ascii")
 
 
 def _b64decode_bytes(raw: Any, field: str) -> bytes:
+    """Strictly decode an ASCII base64 string back to raw bytes.
+
+    Using ``validate=True`` rejects stray whitespace or non-base64 characters
+    that Python's default base64 decoder would silently ignore.
+    """
     if not isinstance(raw, str):
         raise CodecError(f"Field {field!r} must be a base64 string")
     try:
@@ -184,6 +253,7 @@ def _b64decode_bytes(raw: Any, field: str) -> bytes:
 
 
 def _parse_json_object(data: bytes) -> dict[str, Any]:
+    """Decode UTF-8 JSON bytes and ensure the top-level value is a JSON object."""
     if not isinstance(data, bytes):
         raise CodecError("Payload must be bytes")
     try:
@@ -197,6 +267,7 @@ def _parse_json_object(data: bytes) -> dict[str, Any]:
 
 
 def _check_exact_keys(obj: dict[str, Any], expected: frozenset[str], kind: str) -> None:
+    """Reject payloads with missing or unexpected fields to prevent silent schema drift."""
     keys = frozenset(obj.keys())
     if keys != expected:
         missing = expected - keys
@@ -207,12 +278,14 @@ def _check_exact_keys(obj: dict[str, Any], expected: frozenset[str], kind: str) 
 
 
 def _encode_versioned(val: VersionedValue | None) -> dict[str, Any] | None:
+    """Convert an optional VersionedValue into a JSON-serializable dict (or None)."""
     if val is None:
         return None
     return {"value": _b64encode_bytes(val.value), "version": val.version}
 
 
 def _decode_versioned(raw: Any, field: str) -> VersionedValue | None:
+    """Parse and validate an optional VersionedValue dict from decoded JSON."""
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -229,25 +302,32 @@ def _decode_versioned(raw: Any, field: str) -> VersionedValue | None:
 
 
 def _require_str(raw: Any, field: str) -> str:
+    """Assert that a decoded JSON field is a ``str``."""
     if not isinstance(raw, str):
         raise CodecError(f"Field {field!r} must be a str")
     return raw
 
 
 def _require_strict_int(raw: Any, field: str, minimum: int = 1) -> int:
+    """Assert that a decoded JSON field is a true ``int`` (not ``bool``) >= ``minimum``."""
     if type(raw) is not int or raw < minimum:
         raise CodecError(f"Field {field!r} must be an int >= {minimum}")
     return raw
 
 
 def _require_bool(raw: Any, field: str) -> bool:
+    """Assert that a decoded JSON field is a ``bool``."""
     if type(raw) is not bool:
         raise CodecError(f"Field {field!r} must be a bool")
     return raw
 
 
 def encode_command(cmd: KVCommand) -> bytes:
-    """Serialize a KVCommand to strict UTF-8 JSON bytes."""
+    """Serialize a KVCommand to deterministic, compact UTF-8 JSON bytes.
+
+    ``separators=(",", ":")`` strips whitespace and ``sort_keys=True`` fixes
+    key ordering so the same command always produces identical log bytes.
+    """
     payload: dict[str, Any]
     match cmd:
         case PutCommand():
@@ -278,7 +358,11 @@ def encode_command(cmd: KVCommand) -> bytes:
 
 
 def decode_command(data: bytes) -> KVCommand:
-    """Deserialize strict UTF-8 JSON bytes into a validated KVCommand."""
+    """Deserialize strict UTF-8 JSON bytes into a validated KVCommand.
+
+    Re-runs all key, value, version, and session checks via the command
+    dataclasses so every replica validates entries the same way.
+    """
     obj = _parse_json_object(data)
     op = obj.get("op")
     try:
@@ -322,7 +406,12 @@ def decode_command(data: bytes) -> KVCommand:
 
 
 def encode_result(res: KVResult) -> bytes:
-    """Serialize a KVResult to strict UTF-8 JSON bytes."""
+    """Serialize a KVResult to deterministic, compact UTF-8 JSON bytes.
+
+    Results are returned as ``bytes`` from ``KVStateMachine.apply()`` and
+    cached verbatim in the per-client deduplication table so retried commands
+    and snapshots always carry identical serialized responses.
+    """
     payload: dict[str, Any]
     match res:
         case PutResult():

@@ -19,6 +19,21 @@ To start a 4th joining node and add it dynamically:
 
     .venv/bin/python examples/kv_server.py --id n4 --join --cluster examples/cluster_local.json \
         --raft-addr 127.0.0.1:7004 --client-addr 127.0.0.1:8004 --data-dir ./data/n4
+
+How this process is structured:
+- Each OS process runs one ``RaftNode`` + ``KVNode`` + ``KVStateMachine`` backed
+  by a network ``Transport`` (TCP or UDP) and a ``Storage`` engine (segmented
+  WAL, single-file WAL, or in-memory).
+- An ``AsyncHttpJsonServer`` exposes client and operational HTTP endpoints:
+  * ``GET/PUT/DELETE /kv/<key>`` and ``POST /kv/<key>/cas`` (KV operations)
+  * ``GET /status`` (Raft state, WAL bytes, and known peer directory)
+  * ``GET /keys`` (unlinearized snapshot of this node's local KV store)
+  * ``POST /admin/snapshot`` (manual log compaction)
+  * ``POST /cluster/register-peer``, ``/cluster/add``, ``/cluster/remove``
+    (peer address propagation and online membership changes)
+- Requests requiring leadership return HTTP 421 Misdirected Request with the
+  leader's ID and HTTP address when sent to a follower, so clients like
+  ``examples/kv_cli.py`` can redirect automatically.
 """
 
 from __future__ import annotations
@@ -35,6 +50,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+# Allow running directly via `python examples/kv_server.py` without setting PYTHONPATH.
 _EXAMPLES_DIR = str(Path(__file__).resolve().parent)
 if _EXAMPLES_DIR not in sys.path:
     sys.path.insert(0, _EXAMPLES_DIR)
@@ -71,12 +87,26 @@ ServerTransport = AsyncioTcpTransport | AsyncioUdpTransport
 
 
 def _log(node_id: str, msg: str) -> None:
+    """Print a timestamped status line prefixed with this node's ID."""
     ts = time.strftime("%H:%M:%S")
     print(f"[{ts}] [{node_id}] {msg}", flush=True)
 
 
 class KVServerApp:
-    """Runs one RaftNode + KVNode + HTTP/JSON API server inside an OS process."""
+    """Runs one RaftNode + KVNode + HTTP/JSON API server inside an OS process.
+
+    Wires together the full Raft server stack:
+    - ``transport``: peer-to-peer Raft RPC transport (TCP or UDP).
+    - ``storage``: persistent WAL + snapshot store (or in-memory for testing).
+    - ``sm`` / ``raft`` / ``kv``: deterministic KV state machine, consensus
+      engine, and typed KV application wrapper.
+    - ``http_server``: HTTP/1.1 JSON frontend for ``kv_cli.py`` and peer
+      address discovery.
+
+    Separates *listen* addresses (the local interface/port to bind, e.g.
+    ``0.0.0.0:7001``) from *advertise* addresses (the routable IP/port other
+    machines dial, e.g. ``192.168.1.11:7001``).
+    """
 
     def __init__(
         self,
@@ -96,11 +126,13 @@ class KVServerApp:
         request_timeout: float = 3.0,
         quiet: bool = False,
     ) -> None:
+        """Store node configuration and initialize the local peer directory."""
         self.node_id = node_id
         self._raft_listen = raft_listen
         self._raft_advertise = raft_advertise
         self._client_listen = client_listen
         self._client_advertise = client_advertise
+        # Peer directory maps every known node_id to both its Raft and HTTP client addresses.
         self.peer_directory: dict[NodeId, PeerEndpoint] = dict(peer_directory)
         self.peer_directory[node_id] = PeerEndpoint(
             node_id=node_id,
@@ -112,6 +144,7 @@ class KVServerApp:
         self._transport_kind = transport_kind
         self._storage_kind = storage_kind
         self._fsync = fsync
+        # When join=True, RaftNode starts passively (no elections) until added by the leader.
         self._join = join
         self._request_timeout = request_timeout
         self._quiet = quiet
@@ -126,10 +159,17 @@ class KVServerApp:
         self._stopping = False
 
     def _emit(self, msg: str) -> None:
+        """Log a lifecycle message unless ``--quiet`` was passed."""
         if not self._quiet:
             _log(self.node_id, msg)
 
     async def start(self) -> None:
+        """Start the Raft transport, WAL storage, RaftNode, HTTP API, and monitor task.
+
+        Startup order matters: the Raft transport binds first so ``RaftNode``
+        can immediately send/receive RPCs once it replays disk storage, and the
+        HTTP server starts after ``KVNode`` is ready to serve requests.
+        """
         peer_raft_addrs = {
             nid: ep.raft_addr for nid, ep in self.peer_directory.items() if nid != self.node_id
         }
@@ -180,6 +220,7 @@ class KVServerApp:
             self._handle_http,
         )
         await self.http_server.start()
+        # Similarly resolve ephemeral port 0 for the HTTP client API.
         if self._client_advertise[1] == 0:
             self._client_advertise = (self._client_advertise[0], self.http_server.bound_port)
 
@@ -201,6 +242,7 @@ class KVServerApp:
         )
 
     async def stop(self) -> None:
+        """Gracefully shut down HTTP, Raft, transport, and storage in reverse startup order."""
         if self._stopping:
             return
         self._stopping = True
@@ -229,6 +271,7 @@ class KVServerApp:
         raft_addr: tuple[str, int],
         client_addr: tuple[str, int],
     ) -> None:
+        """Record a peer's Raft and HTTP addresses locally and update the Raft transport."""
         self.peer_directory[node_id] = PeerEndpoint(
             node_id=node_id,
             raft_addr=raft_addr,
@@ -238,7 +281,14 @@ class KVServerApp:
             self.transport.update_peer_addr(node_id, raft_addr)
 
     async def _propagate_peer(self, ep: PeerEndpoint) -> None:
-        """Best-effort broadcast of a newly added peer's addresses to all existing peers."""
+        """Best-effort broadcast of a newly added peer's addresses to all existing peers.
+
+        Raft itself only replicates node IDs (e.g. ``"n4"``) in its membership
+        log entries, not IP/port pairs. Before calling ``raft.add_server()``,
+        the leader pushes ``ep``'s addresses to every other node via
+        ``POST /cluster/register-peer`` so followers immediately know how to
+        talk to the newcomer if one of them later becomes leader.
+        """
         payload = {
             "node_id": ep.node_id,
             "raft_addr": format_addr(ep.raft_addr),
@@ -262,7 +312,14 @@ class KVServerApp:
             await asyncio.gather(*(_notify(t) for t in targets))
 
     async def _sync_missing_voters(self) -> None:
-        """If Raft's voter list contains an unknown node_id, fetch its addresses from a peer."""
+        """If Raft's voter list contains an unknown node_id, fetch its addresses from a peer.
+
+        Acts as a self-healing fallback to ``_propagate_peer``: if a node was
+        temporarily offline when a new server joined (or missed the broadcast),
+        it notices the unknown voter ID in ``raft.status().voters`` and queries
+        ``GET /status`` on the leader (or another known peer) to learn the
+        missing ``raft_addr`` and ``client_addr``.
+        """
         if self.raft is None:
             return
         st = self.raft.status()
@@ -317,6 +374,12 @@ class KVServerApp:
     def _redirect_payload(
         self, reason: str, leader_id: NodeId | None
     ) -> tuple[int, dict[str, Any]]:
+        """Build an HTTP 421 Misdirected Request response with a leader hint for clients.
+
+        Includes both ``leader_id`` and ``leader_client_addr`` (when known) so
+        a remote client can immediately retry against the leader without
+        probing every node in the cluster.
+        """
         leader_client: str | None = None
         if leader_id is not None and leader_id in self.peer_directory:
             leader_client = format_addr(self.peer_directory[leader_id].client_addr)
@@ -327,6 +390,7 @@ class KVServerApp:
         }
 
     def _parse_json_body(self, body: bytes) -> dict[str, Any]:
+        """Decode a UTF-8 JSON request body and verify that the top-level value is an object."""
         if not body:
             return {}
         obj = json.loads(body.decode("utf-8"))
@@ -335,6 +399,7 @@ class KVServerApp:
         return obj
 
     def _wal_bytes(self) -> int:
+        """Return total on-disk bytes used by this node's WAL or segment files."""
         if not self._data_dir.exists():
             return 0
         total = 0
@@ -344,10 +409,22 @@ class KVServerApp:
         return total
 
     async def _handle_http(self, req: HttpRequest) -> tuple[int, dict[str, Any]]:
+        """Route incoming HTTP requests to status, admin, membership, and KV endpoints.
+
+        Endpoints:
+        - ``GET /status``: Raft status, WAL size, and known peer directory.
+        - ``GET /keys``: local (non-linearizable) dump of this node's KV store.
+        - ``POST /admin/snapshot``: trigger manual log compaction on this node.
+        - ``POST /cluster/register-peer``: add/update a peer's Raft + HTTP addresses.
+        - ``POST /cluster/add``: propagate peer addresses and add a voting server.
+        - ``POST /cluster/remove``: remove a voting server via Raft.
+        - ``GET/PUT/DELETE /kv/<key>`` & ``POST /kv/<key>/cas``: replicated KV API.
+        """
         assert self.raft is not None
         assert self.kv is not None
         assert self.sm is not None
 
+        # --- Node & cluster inspection ---
         if req.method == "GET" and req.path == "/status":
             st = self.raft.status()
             return 200, {
@@ -369,6 +446,8 @@ class KVServerApp:
             }
 
         if req.method == "GET" and req.path == "/keys":
+            # Reads directly from the local state machine snapshot (useful for inspecting
+            # follower replicas without going through the leader's ReadIndex protocol).
             snap_obj = json.loads(self.sm.snapshot().decode("utf-8"))
             decoded: dict[str, dict[str, Any]] = {}
             for k in sorted(snap_obj["store"]):
@@ -380,6 +459,7 @@ class KVServerApp:
                 }
             return 200, {"node_id": self.node_id, "keys": decoded}
 
+        # --- Local log compaction ---
         if req.method == "POST" and req.path == "/admin/snapshot":
             before = self._wal_bytes()
             snap = await self.raft.compact_log()
@@ -398,6 +478,7 @@ class KVServerApp:
                 "wal_after": after,
             }
 
+        # --- Peer address discovery & dynamic membership ---
         if req.method == "POST" and req.path == "/cluster/register-peer":
             try:
                 data = self._parse_json_body(req.body)
@@ -418,6 +499,8 @@ class KVServerApp:
                 c_addr = parse_addr(str(data["client_addr"]))
             except (KeyError, ValueError) as exc:
                 return 400, {"error": str(exc)}
+            # Register locally and fan out the newcomer's addresses before proposing the
+            # Raft membership change so the leader can immediately dial the joining node.
             ep = PeerEndpoint(node_id=nid, raft_addr=r_addr, client_addr=c_addr)
             self._register_peer_local(nid, r_addr, c_addr)
             await self._propagate_peer(ep)
@@ -454,7 +537,7 @@ class KVServerApp:
                 return 503, {"error": str(exc)}
             return 200, {"voters": list(voters)}
 
-        # Key-value routes: /kv/<key> and /kv/<key>/cas
+        # --- Key-value routes: /kv/<key> and /kv/<key>/cas ---
         if req.path.startswith("/kv/"):
             rest = req.path[len("/kv/") :]
             is_cas = req.method == "POST" and rest.endswith("/cas")
@@ -464,6 +547,7 @@ class KVServerApp:
 
             try:
                 if req.method == "GET" and not is_cas:
+                    # Linearizable read: confirms leadership via ReadIndex before reading.
                     val_obj = await self.kv.get(key, timeout=self._request_timeout)
                     if val_obj is None:
                         return 404, {"found": False, "key": key}
@@ -474,6 +558,8 @@ class KVServerApp:
                         "version": val_obj.version,
                     }
 
+                # Write operations accept optional client_id + seq_num for Raft session
+                # deduplication; if omitted (e.g. raw curl calls), generate a one-shot ID.
                 data = self._parse_json_body(req.body)
                 client_id = str(data.get("client_id") or f"oneshot-{uuid.uuid4()}")
                 seq_num = int(data.get("seq_num", 1))
@@ -553,6 +639,7 @@ class KVServerApp:
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI flags for node identity, cluster config, network bindings, and storage."""
     parser = argparse.ArgumentParser(description="Standalone pyraft-asyncio KV server node.")
     parser.add_argument("--id", required=True, dest="node_id", help="Unique node ID (e.g. n1).")
     parser.add_argument(
@@ -628,6 +715,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _build_app(args: argparse.Namespace) -> KVServerApp:
+    """Merge shared ``--cluster`` JSON defaults with per-node CLI flag overrides."""
     peer_dir: dict[NodeId, PeerEndpoint] = {}
     transport_kind = "tcp"
     storage_kind = "segmented"
@@ -636,6 +724,7 @@ def _build_app(args: argparse.Namespace) -> KVServerApp:
     election_max_ms = 700
     snapshot_threshold: int | None = None
 
+    # 1. Load cluster-wide defaults from --cluster JSON if provided.
     if args.cluster is not None:
         spec = load_cluster_spec(args.cluster)
         peer_dir.update(spec.nodes)
@@ -646,6 +735,7 @@ def _build_app(args: argparse.Namespace) -> KVServerApp:
         election_max_ms = spec.election_max_ms
         snapshot_threshold = spec.snapshot_threshold
 
+    # 2. Apply explicit --peers / --client-peers maps (defaults HTTP port to raft_port + 1000).
     if args.peers is not None:
         raft_map = parse_peer_map(args.peers)
         client_map = parse_peer_map(args.client_peers) if args.client_peers else {}
@@ -653,6 +743,7 @@ def _build_app(args: argparse.Namespace) -> KVServerApp:
             c_addr = client_map.get(nid, (r_addr[0], r_addr[1] + 1000))
             peer_dir[nid] = PeerEndpoint(node_id=nid, raft_addr=r_addr, client_addr=c_addr)
 
+    # 3. Resolve this node's advertised and local listen addresses.
     existing = peer_dir.get(args.node_id)
     if args.raft_addr is not None:
         raft_adv = parse_addr(args.raft_addr)
@@ -698,8 +789,10 @@ def _build_app(args: argparse.Namespace) -> KVServerApp:
 
 
 async def _serve(app: KVServerApp) -> None:
+    """Run ``app`` until ``SIGINT`` or ``SIGTERM`` arrives, then perform a clean shutdown."""
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
+    # Register OS signal handlers so Ctrl-C or `kill <pid>` flushes and closes WAL files cleanly.
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_event.set)
@@ -712,6 +805,7 @@ async def _serve(app: KVServerApp) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    """CLI entry point for launching a standalone Raft KV server process."""
     args = _parse_args(argv)
     app = _build_app(args)
     with contextlib.suppress(KeyboardInterrupt):

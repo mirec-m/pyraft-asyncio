@@ -228,6 +228,15 @@ docs/
 - **Zero Runtime Dependencies:** Uses only the Python 3.12+ standard library at runtime. Dev tools (`pytest`, `pytest-asyncio`, `pytest-cov`, `hypothesis`, `mypy`, `ruff`) are dev-only.
 - **Network Security Note:** The built-in TCP and UDP transports send unencrypted JSON without cryptographic peer authentication; for untrusted networks, tunnel peer traffic over mTLS, WireGuard, Tailscale, or a private VPC/VPN.
 
+### How to Read This Codebase
+If you are new to Raft or exploring this repository to learn how a consensus engine fits together, this reading order builds up one layer at a time:
+
+1. **Data types & contracts:** Start with [src/raft/types.py](src/raft/types.py) (RPCs, `LogEntry`, `HardState`, `Snapshot`, exceptions), [src/raft/interfaces.py](src/raft/interfaces.py) (`StateMachine`, `Storage`, `Transport`), and [src/raft/events.py](src/raft/events.py) (`RaftConfig`, `RaftEvent`, `RaftEffect`).
+2. **In-memory state & pure protocol:** Read [src/raft/_state.py](src/raft/_state.py) (`_RaftLog` sentinel compaction, `_LeaderState`, `_SnapshotReceiver`, `_StepContext`) and then [src/raft/core.py](src/raft/core.py) starting from `RaftCore.step()`.
+3. **Async runtime wiring:** Read [src/raft/node.py](src/raft/node.py) to see how `RaftNode._actor_loop()` feeds events into `RaftCore`, batches proposals, and runs `PersistEffect` before network/app effects.
+4. **Durability & networking:** Explore [src/raft/storage/_wal_common.py](src/raft/storage/_wal_common.py), [src/raft/storage/wal.py](src/raft/storage/wal.py), and [src/raft/storage/segmented_wal.py](src/raft/storage/segmented_wal.py) for crash-safe two-step compaction, then [src/raft/transport/tcp.py](src/raft/transport/tcp.py) and [src/raft/transport/udp.py](src/raft/transport/udp.py) for framing and out-of-order datagram reassembly.
+5. **Testing & real application:** Read [tests/harness/des.py](tests/harness/des.py), [tests/harness/invariants.py](tests/harness/invariants.py), and [tests/harness/linearizability.py](tests/harness/linearizability.py) to see how distributed chaos is tested deterministically, and [examples/kv_app/](examples/kv_app) to see client deduplication, CAS, and linearizable reads in practice.
+
 ## Development & Repo Examples
 
 ### Setup (with `uv`)
@@ -360,4 +369,5 @@ asyncio.run(main())
 - Diego Ongaro, *Consensus: Bridging Theory and Practice* (Stanford PhD Dissertation, 2014) + July 2015 single-server membership erratum
 - Architectural inspiration: [`etcd/raft`](https://github.com/etcd-io/raft) (sans-I/O core), [`MicroRaft`](https://github.com/MicroRaft/MicroRaft) (single-threaded actor model), [`LogCabin`](https://github.com/logcabin/logcabin), and Jon Gjengset's [*Students' Guide to Raft*](https://thesquareplanet.com/blog/students-guide-to-raft/)
 - Detailed design log and failure matrix: [docs/PLAN.md](docs/PLAN.md)
+- Release history: [CHANGELOG.md](CHANGELOG.md)
 - License: [MIT](LICENSE)

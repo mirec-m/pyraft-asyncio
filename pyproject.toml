@@ -1,6 +1,6 @@
 [project]
 name = "pyraft-asyncio"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standard-compliant Python asyncio Raft consensus module with sans-I/O core"
 readme = "README.md"
 license = "MIT"

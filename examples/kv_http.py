@@ -1,7 +1,18 @@
 """Lightweight stdlib asyncio HTTP/1.1 JSON server, client, and cluster config helpers.
 
-Used by ``examples/kv_server.py`` and ``examples/kv_cli.py`` to run Raft nodes as separate
-OS processes (on localhost or across different machines) with zero external dependencies.
+Used by ``examples/kv_server.py`` and ``examples/kv_cli.py`` to run Raft nodes as
+separate OS processes (on localhost or across different machines) with zero
+third-party dependencies (no aiohttp, FastAPI, or requests needed).
+
+Design highlights:
+- Uses a simple one-request-per-connection HTTP/1.1 model (``Connection: close``)
+  with explicit ``Content-Length`` framing so both the server and client stay
+  short, predictable, and free of chunked-encoding or keep-alive edge cases.
+- Enforces a body size cap (default 4 MiB, returning HTTP 413 Payload Too Large)
+  and socket read timeouts so a slow or misbehaving client cannot tie up a node.
+- Uses HTTP 421 Misdirected Request to signal Raft leader redirects: when a
+  client sends a KV or membership request to a follower, the server responds
+  with status 421 plus the current leader's ID and client address.
 """
 
 from __future__ import annotations
@@ -15,6 +26,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+# Standard HTTP reason phrases used when building response status lines.
+# Notable Raft-specific codes used by kv_server.py:
+#   409 Conflict            - another membership change is already in progress
+#   413 Payload Too Large   - request Content-Length exceeds AsyncHttpJsonServer's size cap
+#   421 Misdirected Request - request hit a non-leader; JSON body includes leader redirect hint
+#   503 Service Unavailable - proposal timed out (no quorum) or node is shutting down
 _HTTP_REASONS: dict[int, str] = {
     200: "OK",
     400: "Bad Request",
@@ -30,13 +47,19 @@ _HTTP_REASONS: dict[int, str] = {
 
 @dataclass(frozen=True, slots=True)
 class PeerEndpoint:
-    """Network addresses for a single Raft KV server node."""
+    """Network addresses for a single Raft KV server node.
+
+    Each server exposes two distinct network ports:
+    - ``raft_addr``: internal peer-to-peer Raft RPC traffic (TCP or UDP).
+    - ``client_addr``: external HTTP/JSON API for CLI clients and admin endpoints.
+    """
 
     node_id: str
     raft_addr: tuple[str, int]
     client_addr: tuple[str, int]
 
     def to_dict(self) -> dict[str, str]:
+        """Serialize both addresses into ``host:port`` strings for JSON responses."""
         return {
             "raft_addr": format_addr(self.raft_addr),
             "client_addr": format_addr(self.client_addr),
@@ -45,7 +68,12 @@ class PeerEndpoint:
 
 @dataclass(frozen=True, slots=True)
 class ClusterSpec:
-    """Parsed cluster configuration file shared across nodes and CLI clients."""
+    """Parsed cluster configuration file shared across nodes and CLI clients.
+
+    Loaded from a JSON file like ``examples/cluster_local.json`` so every server
+    process and CLI instance agrees on node addresses, transport/storage choices,
+    and Raft election/heartbeat timings.
+    """
 
     nodes: dict[str, PeerEndpoint]
     transport: str = "tcp"
@@ -57,7 +85,12 @@ class ClusterSpec:
 
 
 def parse_addr(raw: str) -> tuple[str, int]:
-    """Parse ``host:port`` into ``(host, port)``."""
+    """Parse ``host:port`` into ``(host, port)`` with port range validation.
+
+    Uses ``rsplit(':', 1)`` so hosts containing colons (like bracketed IPv6
+    addresses) split on the final port separator. Port 0 is allowed so callers
+    can request an OS-assigned ephemeral port in tests.
+    """
     text = raw.strip()
     if ":" not in text:
         raise ValueError(f"Expected host:port, got {raw!r}")
@@ -76,7 +109,18 @@ def format_addr(addr: tuple[str, int]) -> str:
 
 
 def load_cluster_spec(path: Path) -> ClusterSpec:
-    """Load a shared JSON cluster specification file."""
+    """Load and validate a shared JSON cluster specification file.
+
+    Expected JSON shape::
+
+        {
+            "transport": "tcp",
+            "storage": "segmented",
+            "nodes": {
+                "n1": {"raft_addr": "127.0.0.1:7001", "client_addr": "127.0.0.1:8001"}
+            }
+        }
+    """
     obj = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(obj, dict):
         raise ValueError("Cluster config JSON must be an object")
@@ -108,7 +152,11 @@ def load_cluster_spec(path: Path) -> ClusterSpec:
 
 
 def parse_peer_map(raw: str) -> dict[str, tuple[str, int]]:
-    """Parse ``n1=host1:port1,n2=host2:port2`` into ``{node_id: (host, port)}``."""
+    """Parse ``n1=host1:port1,n2=host2:port2`` into ``{node_id: (host, port)}``.
+
+    Used for CLI flags like ``--peers`` and ``--nodes`` when running without a
+    shared JSON cluster file.
+    """
     result: dict[str, tuple[str, int]] = {}
     if not raw.strip():
         return result
@@ -128,18 +176,29 @@ def parse_peer_map(raw: str) -> dict[str, tuple[str, int]]:
 
 @dataclass(frozen=True, slots=True)
 class HttpRequest:
-    """Minimal parsed HTTP/1.1 request."""
+    """Minimal parsed HTTP/1.1 request passed to ``AsyncHttpJsonServer`` handlers.
+
+    ``path`` has any query string stripped and percent-encoding decoded (e.g.
+    ``/kv/hello%20world`` becomes ``/kv/hello world``).
+    """
 
     method: str
     path: str
     body: bytes
 
 
+# Async handler callback signature: takes an HttpRequest, returns (status_code, json_dict).
 HttpHandler = Callable[[HttpRequest], Awaitable[tuple[int, dict[str, Any]]]]
 
 
 class AsyncHttpJsonServer:
-    """Minimal single-request-per-connection HTTP/1.1 JSON server (zero dependencies)."""
+    """Minimal single-request-per-connection HTTP/1.1 JSON server (zero dependencies).
+
+    Built directly on ``asyncio.start_server``. Each incoming TCP connection
+    reads one HTTP header block + exact ``Content-Length`` body, invokes the
+    async handler, writes a JSON response with ``Connection: close``, and
+    closes the socket.
+    """
 
     def __init__(
         self,
@@ -149,22 +208,27 @@ class AsyncHttpJsonServer:
         *,
         max_body_bytes: int = 4 * 1024 * 1024,
     ) -> None:
+        """Configure bind address, request handler, and maximum allowed request body size."""
         self._host = host
         self._port = port
         self._handler = handler
+        # Reject requests larger than this cap with HTTP 413 to prevent OOM on bad input.
         self._max_body_bytes = max_body_bytes
         self._server: asyncio.Server | None = None
         self._bound_port: int | None = None
+        # Track active connection tasks so stop() can cancel and await them cleanly.
         self._conn_tasks: set[asyncio.Task[None]] = set()
         self._stopping = False
 
     @property
     def bound_port(self) -> int:
+        """Return the actual TCP port bound by the OS (useful when started with port 0)."""
         if self._bound_port is None:
             raise RuntimeError("HTTP server has not been started")
         return self._bound_port
 
     async def start(self) -> None:
+        """Bind the listening TCP socket and begin accepting HTTP connections."""
         self._stopping = False
         self._server = await asyncio.start_server(
             self._handle_client,
@@ -176,6 +240,7 @@ class AsyncHttpJsonServer:
             self._bound_port = int(sockets[0].getsockname()[1])
 
     async def stop(self) -> None:
+        """Stop accepting new connections and cancel any in-flight request handlers."""
         self._stopping = True
         if self._server is not None:
             self._server.close()
@@ -194,20 +259,26 @@ class AsyncHttpJsonServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        """Parse one HTTP/1.1 request, dispatch to ``self._handler``, and send a JSON reply."""
         task = asyncio.current_task()
         if task is not None:
             self._conn_tasks.add(task)
         try:
+            # HTTP/1.1 headers end at the blank line "\r\n\r\n". asyncio's default StreamReader
+            # buffer limit (64 KiB) also bounds header size, raising LimitOverrunError if exceeded.
             raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+            # RFC 9112 specifies ISO-8859-1 for raw HTTP header bytes.
             lines = raw_head.decode("iso-8859-1").split("\r\n")
             req_parts = lines[0].split(" ")
             if len(req_parts) < 2:
                 await self._write_json(writer, 400, {"error": "malformed request line"})
                 return
             method = req_parts[0].upper()
+            # Drop any "?query=..." suffix and decode %XX escapes in key paths.
             raw_target = req_parts[1].split("?", 1)[0]
             path = unquote(raw_target)
 
+            # Scan header lines case-insensitively to find Content-Length (default 0 for GET/etc.).
             content_length = 0
             for hdr_line in lines[1:]:
                 if not hdr_line:
@@ -217,12 +288,14 @@ class AsyncHttpJsonServer:
                     if name.strip().lower() == "content-length":
                         content_length = int(val.strip())
 
+            # Enforce body size cap before allocating or reading the request payload.
             if content_length < 0 or content_length > self._max_body_bytes:
                 await self._write_json(writer, 413, {"error": "payload too large"})
                 return
 
             body = b""
             if content_length > 0:
+                # Read the exact byte count declared in Content-Length.
                 body = await asyncio.wait_for(reader.readexactly(content_length), timeout=5.0)
 
             status_code, resp_obj = await self._handler(
@@ -237,9 +310,11 @@ class AsyncHttpJsonServer:
             OSError,
             ValueError,
         ):
+            # Malformed framing, oversized headers, invalid Content-Length, or client timeout.
             with contextlib.suppress(OSError, ConnectionError):
                 await self._write_json(writer, 400, {"error": "bad request"})
         except Exception as exc:
+            # Unexpected server-side bug: surface as HTTP 500 rather than dropping the connection.
             with contextlib.suppress(OSError, ConnectionError):
                 await self._write_json(writer, 500, {"error": str(exc)})
         finally:
@@ -255,6 +330,7 @@ class AsyncHttpJsonServer:
         status_code: int,
         payload: Mapping[str, Any],
     ) -> None:
+        """Serialize ``payload`` as compact UTF-8 JSON and write a full HTTP/1.1 response."""
         reason = _HTTP_REASONS.get(status_code, "Error")
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         response = (
@@ -276,7 +352,13 @@ async def http_json_request(
     *,
     timeout: float = 3.0,
 ) -> tuple[int, dict[str, Any]]:
-    """Send a single HTTP/1.1 JSON request over asyncio TCP and parse the JSON response."""
+    """Send a single HTTP/1.1 JSON request over asyncio TCP and parse the JSON response.
+
+    Opens a fresh TCP connection, writes the HTTP request with an explicit
+    ``Content-Length`` and ``Connection: close``, reads the status code and
+    headers, reads the exact response body (or until EOF if ``Content-Length``
+    is absent), and returns ``(status_code, decoded_json_object)``.
+    """
     host, port = addr
     body_bytes = (
         json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else b""
@@ -294,8 +376,10 @@ async def http_json_request(
     try:
         writer.write(req)
         await asyncio.wait_for(writer.drain(), timeout=timeout)
+        # Read response headers up to the blank separator line.
         raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=timeout)
         lines = raw_head.decode("iso-8859-1").split("\r\n")
+        # Status line format: "HTTP/1.1 200 OK" -> extract numeric status code.
         status_parts = lines[0].split(" ", 2)
         if len(status_parts) < 2:
             raise ValueError(f"Malformed HTTP response line: {lines[0]!r}")
@@ -308,6 +392,7 @@ async def http_json_request(
                 if name.strip().lower() == "content-length":
                     content_length = int(val.strip())
 
+        # Prefer exact framing via Content-Length; fall back to reading until connection close.
         if content_length is not None:
             raw_body = await asyncio.wait_for(reader.readexactly(content_length), timeout=timeout)
         else:

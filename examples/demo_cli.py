@@ -5,11 +5,19 @@ Run directly from the repository root (no extra dependencies required):
     .venv/bin/python examples/demo_cli.py
     .venv/bin/python examples/demo_cli.py --nodes 5 --transport udp --storage segmented
 
-The demo runs real ``RaftNode`` instances over localhost TCP or UDP (``AsyncioTcpTransport``
-or ``AsyncioUdpTransport``) with crash-safe disk logs (``FileWalStorage`` or
-``SegmentedWalStorage``). User input is read on a background thread via ``asyncio.to_thread``
-so Raft heartbeats, elections, and replication keep running smoothly while waiting at the
-prompt.
+Architecture overview:
+- Every node in the cluster runs inside this single Python ``asyncio`` process,
+  making it easy to observe Raft elections, log replication, failovers, log
+  compaction, and dynamic membership changes from one terminal.
+- Even though nodes share one process, they communicate over real localhost
+  sockets (``AsyncioTcpTransport`` or ``AsyncioUdpTransport``) and persist
+  their Raft state to real crash-safe disk logs (``FileWalStorage`` or
+  ``SegmentedWalStorage``), exercising the full production I/O path.
+- User input is read on a background worker thread via ``asyncio.to_thread``
+  so blocking terminal reads never stall the ``asyncio`` event loop where
+  Raft heartbeats, election timers, and RPC handlers are running.
+- On POSIX terminals, Python's stdlib ``readline`` module is loaded when
+  available to enable arrow-up/down command history and line editing.
 """
 
 from __future__ import annotations
@@ -46,6 +54,7 @@ from raft import (  # noqa: E402
     SegmentedWalStorage,
 )
 
+# Type aliases for the swappable transport and disk-storage backends supported by the demo.
 TransportKind = Literal["tcp", "udp"]
 StorageKind = Literal["wal", "segmented"]
 DemoTransport = AsyncioTcpTransport | AsyncioUdpTransport
@@ -53,6 +62,12 @@ DemoStorage = FileWalStorage | SegmentedWalStorage
 
 
 def _wal_bytes(data_dir: Path) -> int:
+    """Return total on-disk bytes used by WAL files in ``data_dir``.
+
+    Counts both the single-file WAL (``raft.wal`` from ``FileWalStorage``) and
+    rotated segment files (``*.seg`` from ``SegmentedWalStorage``) so the user
+    can watch log growth and see disk usage drop after running ``snapshot``.
+    """
     if not data_dir.exists():
         return 0
     return sum(
@@ -64,7 +79,13 @@ def _wal_bytes(data_dir: Path) -> int:
 
 @dataclass
 class _NodeSlot:
-    """Live runtime handles (or stopped placeholder) for a single cluster node."""
+    """Live runtime handles (or stopped placeholder) for a single cluster node.
+
+    When a node is killed via ``kill <node_id>``, its ``_NodeSlot`` stays in
+    ``DemoCluster._slots`` with ``running=False`` and its ``data_dir`` intact
+    on disk, so ``restart <node_id>`` can reboot it from its saved WAL and
+    snapshot files.
+    """
 
     node_id: NodeId
     data_dir: Path
@@ -78,7 +99,15 @@ class _NodeSlot:
 
 
 class DemoCluster:
-    """Manages a live local Raft + KV cluster with fault injection and membership controls."""
+    """Manages a live local Raft + KV cluster with fault injection and membership controls.
+
+    Hosts N ``RaftNode`` + ``KVNode`` instances inside one ``asyncio`` event loop,
+    wiring them together over localhost TCP/UDP sockets and per-node disk
+    directories. Provides operations to simulate crashes (``kill_node``),
+    disk-backed recoveries (``restart_node``), manual log compaction
+    (``snapshot_nodes``), and online cluster resizing (``add_node`` /
+    ``remove_node``).
+    """
 
     def __init__(
         self,
@@ -90,11 +119,18 @@ class DemoCluster:
         transport_kind: TransportKind = "tcp",
         storage_kind: StorageKind = "wal",
     ) -> None:
+        """Configure cluster size, storage/transport backends, and Raft timing parameters.
+
+        If ``data_dir`` is omitted, a temporary directory is created and
+        automatically deleted when ``stop()`` runs. Passing an explicit
+        ``data_dir`` keeps the WAL and snapshot files on disk after exit.
+        """
         if num_nodes < 1:
             raise ValueError("num_nodes must be >= 1")
         self._num_nodes = num_nodes
         self._transport_kind: TransportKind = transport_kind
         self._storage_kind: StorageKind = storage_kind
+        # Only delete data_dir on shutdown when this class created the temp dir itself.
         self._owns_dir = data_dir is None
         self.data_dir = (
             Path(tempfile.mkdtemp(prefix="pyraft-demo-")) if data_dir is None else Path(data_dir)
@@ -117,15 +153,27 @@ class DemoCluster:
 
     @property
     def node_ids(self) -> tuple[NodeId, ...]:
+        """Return all known node IDs in the cluster (both running and stopped)."""
         return tuple(self._slots.keys())
 
     def _make_transport(self, node_id: NodeId) -> DemoTransport:
+        """Create a localhost transport bound to port 0 so the OS assigns a free port.
+
+        Peer addresses start empty and are populated once every node's socket
+        has bound and revealed its ephemeral port.
+        """
         if self._transport_kind == "udp":
             return AsyncioUdpTransport(node_id, "127.0.0.1", 0, {})
         return AsyncioTcpTransport(node_id, "127.0.0.1", 0, {})
 
     async def start(self) -> None:
-        """Start all initial cluster nodes and wait briefly for an initial leader."""
+        """Start all initial cluster nodes and wait briefly for an initial leader.
+
+        Bootstrap happens in three steps because nodes bind ephemeral ports:
+        1. Start every node's transport so the OS assigns each a free port.
+        2. Cross-register every node's ``(127.0.0.1, port)`` with all peers.
+        3. Start ``RaftNode`` and ``KVNode`` on each slot and wait for election.
+        """
         if self._started:
             return
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -158,7 +206,10 @@ class DemoCluster:
         await self.wait_for_leader(timeout=5.0)
 
     async def stop(self) -> None:
-        """Cleanly stop all running nodes, transports, and WAL files."""
+        """Cleanly stop all running nodes, transports, and WAL files.
+
+        Also removes ``self.data_dir`` if it was auto-created as a temp folder.
+        """
         for slot in list(self._slots.values()):
             await self._teardown_slot(slot)
         self._client = None
@@ -167,6 +218,7 @@ class DemoCluster:
             shutil.rmtree(self.data_dir, ignore_errors=True)
 
     def _make_storage(self, data_dir: Path) -> DemoStorage:
+        """Open the configured WAL storage backend inside a node's directory."""
         if self._storage_kind == "segmented":
             return SegmentedWalStorage(data_dir)
         return FileWalStorage(data_dir)
@@ -178,6 +230,12 @@ class DemoCluster:
         peers: list[NodeId],
         join: bool,
     ) -> None:
+        """Instantiate and start storage, state machine, RaftNode, and KVNode for one slot.
+
+        When ``slot.data_dir`` already holds a WAL/snapshot (on ``restart``),
+        ``RaftNode.start()`` replays persisted entries and restores the latest
+        snapshot into the fresh ``KVStateMachine`` before resuming replication.
+        """
         assert slot.transport is not None
         storage = self._make_storage(slot.data_dir)
         sm = KVStateMachine()
@@ -198,6 +256,7 @@ class DemoCluster:
         slot.running = True
 
     async def _teardown_slot(self, slot: _NodeSlot) -> None:
+        """Stop a node's Raft engine, network socket, and WAL handle without deleting disk data."""
         slot.running = False
         if slot.raft is not None:
             await slot.raft.stop()
@@ -213,7 +272,11 @@ class DemoCluster:
         slot.port = None
 
     def _sync_all_peer_addrs(self) -> None:
-        """Broadcast every running node's TCP address to all other running transports."""
+        """Broadcast every running node's localhost address to all other running transports.
+
+        Called at startup, after a node restarts (receiving a new ephemeral port),
+        and when a new node is added dynamically.
+        """
         for nid, slot in self._slots.items():
             if slot.transport is None:
                 continue
@@ -222,6 +285,11 @@ class DemoCluster:
                     slot.transport.update_peer_addr(peer_id, ("127.0.0.1", peer_slot.port))
 
     def _rebuild_client(self) -> None:
+        """Refresh the in-process ``KVClient`` with the currently running ``KVNode`` handles.
+
+        ``KVClient`` automatically routes requests to the current leader and retries
+        across surviving nodes during an election failover.
+        """
         live_kv = {
             nid: slot.kv
             for nid, slot in self._slots.items()
@@ -238,12 +306,18 @@ class DemoCluster:
         )
 
     def _require_client(self) -> KVClient:
+        """Return the active ``KVClient`` or raise if every node has been killed."""
         if self._client is None:
             raise ClusterUnavailableError("No running nodes in cluster")
         return self._client
 
     def find_leader_id(self) -> NodeId | None:
-        """Return the running leader with the highest term, if any."""
+        """Return the running leader with the highest term, if any.
+
+        During a brief failover window two nodes can momentarily believe they
+        are leader (an old deposed leader and a newly elected one); picking the
+        highest term identifies the true current leader.
+        """
         best_id: NodeId | None = None
         best_term = -1
         for nid, slot in self._slots.items():
@@ -266,6 +340,7 @@ class DemoCluster:
         return None
 
     def _current_voters(self) -> tuple[NodeId, ...]:
+        """Return the cluster's latest committed voter set from the leader or any live node."""
         leader_id = self.find_leader_id()
         if leader_id is not None:
             leader_raft = self._slots[leader_id].raft
@@ -277,7 +352,12 @@ class DemoCluster:
         return tuple(self._slots.keys())
 
     async def kill_node(self, node_id: NodeId) -> str:
-        """Stop a single node (keeping its WAL and snapshot files on disk)."""
+        """Stop a single node (keeping its WAL and snapshot files on disk).
+
+        Simulates a crash stop: the node stops answering RPCs and heartbeats.
+        If it was the leader, the remaining quorum will time out and elect a
+        new leader automatically.
+        """
         slot = self._slots.get(node_id)
         if slot is None:
             raise ValueError(f"Unknown node {node_id!r}")
@@ -288,7 +368,11 @@ class DemoCluster:
         return f"Killed {node_id} (data preserved in {slot.data_dir})."
 
     async def restart_node(self, node_id: NodeId) -> str:
-        """Restart a stopped node from its saved WAL + snapshot directory."""
+        """Restart a stopped node from its saved WAL + snapshot directory.
+
+        Binds a fresh ephemeral port, broadcasts the updated port to all peers,
+        and replays the node's on-disk log before catching up with the leader.
+        """
         slot = self._slots.get(node_id)
         if slot is None:
             raise ValueError(f"Unknown node {node_id!r}")
@@ -303,12 +387,20 @@ class DemoCluster:
 
         voters = self._current_voters()
         peers = [p for p in voters if p != node_id]
+        # If the node was removed while stopped, boot it passively (join=True) so it does not
+        # start disruptive elections against a cluster that no longer considers it a voter.
         await self._boot_slot(slot, peers=peers, join=(node_id not in voters))
         self._rebuild_client()
         return f"Restarted {node_id} on 127.0.0.1:{slot.port}."
 
     async def add_node(self, node_id: NodeId) -> str:
-        """Spin up a new joining node and add it as a voting member via the leader."""
+        """Spin up a new joining node and add it as a voting member via the leader.
+
+        The new node boots with ``join=True`` (passive non-voting mode) so it
+        waits for the leader to stream the existing log/snapshot and commit a
+        membership-change entry via ``leader_raft.add_server()``. If the
+        membership change fails or times out, the new node is torn down cleanly.
+        """
         if not node_id or any(ch.isspace() for ch in node_id):
             raise ValueError("Node ID must be a non-empty word without whitespace")
         if node_id in self._slots:
@@ -335,12 +427,14 @@ class DemoCluster:
             port=transport.bound_port,
         )
         self._slots[node_id] = slot
+        # Share the new node's port with existing peers before asking the leader to dial it.
         self._sync_all_peer_addrs()
         await self._boot_slot(slot, peers=current_voters, join=True)
 
         try:
             new_voters = await leader_raft.add_server(node_id, timeout=self._request_timeout)
         except Exception:
+            # Roll back local slot state if Raft rejected or timed out the config change.
             await self._teardown_slot(slot)
             del self._slots[node_id]
             raise
@@ -349,7 +443,12 @@ class DemoCluster:
         return f"Added {node_id} on 127.0.0.1:{slot.port}. Active voters: {', '.join(new_voters)}"
 
     async def remove_node(self, node_id: NodeId) -> str:
-        """Remove a voting member via the leader (supports leader self-removal too)."""
+        """Remove a voting member via the leader (supports leader self-removal too).
+
+        The removed node remains running as a non-voting process until killed;
+        if the leader removes itself, Raft steps it down once the new
+        configuration commits.
+        """
         if node_id not in self._slots:
             raise ValueError(f"Unknown node {node_id!r}")
         leader_id = await self.wait_for_leader(timeout=2.0)
@@ -363,7 +462,12 @@ class DemoCluster:
         return f"Removed {node_id}{note}. Active voters: {', '.join(new_voters)}"
 
     async def snapshot_nodes(self, target: NodeId | None = None) -> str:
-        """Trigger manual log compaction on one node or on all running nodes."""
+        """Trigger manual log compaction on one node or on all running nodes.
+
+        Calls ``raft.compact_log()`` to snapshot the current ``KVStateMachine``
+        and discard already-applied WAL entries, reporting before/after WAL
+        sizes in bytes.
+        """
         if target is not None:
             slot = self._slots.get(target)
             if slot is None:
@@ -392,7 +496,12 @@ class DemoCluster:
         return "\n".join(lines)
 
     def local_keys(self, target: NodeId | None = None) -> tuple[NodeId, dict[str, tuple[str, int]]]:
-        """Inspect local KVStateMachine contents of a node (defaults to current leader)."""
+        """Inspect local KVStateMachine contents of a node (defaults to current leader).
+
+        Unlike ``get`` (which performs a linearizable ReadIndex round-trip
+        through the leader), this reads a node's local state machine snapshot
+        directly so you can verify that followers have replicated your writes.
+        """
         node_id = target if target is not None else self.find_leader_id()
         if node_id is None:
             raise ClusterUnavailableError("No leader elected (specify a node_id to inspect)")
@@ -411,7 +520,12 @@ class DemoCluster:
         return node_id, decoded
 
     def format_status(self) -> str:
-        """Render a tabular summary of every cluster node's Raft state and WAL size."""
+        """Render a tabular summary of every cluster node's Raft state and WAL size.
+
+        Columns show each node's up/stopped state, Raft role, term, perceived
+        leader, commit/applied/log/snapshot indices, on-disk WAL bytes, and
+        committed voter list.
+        """
         header = (
             f"{'NODE':<6} {'STATE':<7} {'ROLE':<9} {'TERM':>4} {'LEADER':<6} "
             f"{'COMMIT':>6} {'APPLIED':>7} {'LOG':>5} {'SNAP':>5} {'WAL_B':>7}  VOTERS"
@@ -464,14 +578,23 @@ HELP_TEXT = """Available commands:
 
 
 class DemoShell:
-    """Command parser and dispatcher for interactive or scripted control of DemoCluster."""
+    """Command parser and dispatcher for interactive or scripted control of DemoCluster.
+
+    Separated from ``run_repl`` so automated tests and scripts can feed command
+    strings directly to ``execute()`` without touching stdin/stdout.
+    """
 
     def __init__(self, cluster: DemoCluster) -> None:
+        """Bind the shell to a ``DemoCluster`` instance."""
         self.cluster = cluster
         self.should_exit = False
 
     async def execute(self, line: str) -> str:
-        """Execute one command line and return human-readable output (never raises)."""
+        """Execute one command line and return human-readable output (never raises).
+
+        Uses ``shlex.split`` so quoted values with spaces (for example
+        ``put greeting "hello world"``) are parsed like a normal shell.
+        """
         stripped = line.strip()
         if not stripped:
             return ""
@@ -489,6 +612,7 @@ class DemoShell:
             return f"Error: {exc}"
 
     async def _dispatch(self, cmd: str, args: list[str]) -> str:
+        """Route a parsed command and its arguments to the corresponding cluster action."""
         if cmd in ("help", "?"):
             return HELP_TEXT
         if cmd in ("quit", "exit"):
@@ -542,6 +666,7 @@ class DemoShell:
             if len(args) != 3:
                 return "Usage: cas <key> <expected_version|none> <new_value>"
             key, raw_ver, new_val = args
+            # "none" asserts that the key does not currently exist (create-if-absent).
             expected_ver = None if raw_ver.lower() == "none" else int(raw_ver)
             cas_res = await self.cluster._require_client().cas(
                 key, expected_ver, new_val.encode("utf-8")
@@ -596,7 +721,14 @@ class DemoShell:
 
 
 async def run_repl(cluster: DemoCluster) -> None:
-    """Run the interactive prompt loop without blocking Raft's asyncio event loop."""
+    """Run the interactive prompt loop without blocking Raft's asyncio event loop.
+
+    Importing ``readline`` hooks Python's built-in ``input()`` so POSIX users
+    get arrow-up/down history and Emacs/Vi editing for free. Calling
+    ``asyncio.to_thread(input, prompt)`` offloads the blocking stdin read to a
+    thread pool so Raft heartbeats, elections, and replication continue running
+    in the background while you type.
+    """
     # Enable arrow-up/down command history and line editing on POSIX terminals (stdlib).
     with contextlib.suppress(ImportError):
         import readline  # noqa: F401
@@ -623,6 +755,7 @@ async def run_repl(cluster: DemoCluster) -> None:
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI flags for cluster size, transport/storage backends, and Raft timers."""
     parser = argparse.ArgumentParser(
         description="Interactive CLI demo for a local pyraft-asyncio KV cluster."
     )
@@ -678,6 +811,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> None:
+    """CLI entry point: build ``RaftConfig`` and ``DemoCluster``, then launch the REPL."""
     args = _parse_args(argv)
     config = RaftConfig(
         heartbeat_interval_ms=args.heartbeat_ms,

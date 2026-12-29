@@ -95,7 +95,7 @@ from raft.types import (
 try:
     __version__ = _pkg_version("pyraft-asyncio")
 except PackageNotFoundError:  # pragma: no cover - source checkout without installed dist-info
-    __version__ = "0.1.0"
+    __version__ = "0.2.0"
 
 __all__ = [
     "AppendEntriesRequest",
