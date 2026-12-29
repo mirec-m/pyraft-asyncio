@@ -1,8 +1,9 @@
 """Segmented append-only WAL storage with fast prefix-segment deletion on compaction.
 
 How this differs from single-file ``FileWalStorage``:
-  Instead of growing one ``raft.wal`` file forever and rewriting all remaining entries on every
-  snapshot, ``SegmentedWalStorage`` splits the log into fixed-size numbered segment files:
+  In ``FileWalStorage``, every snapshot compaction has to rewrite all remaining post-snapshot
+  entries into a fresh ``raft.wal.tmp`` file. ``SegmentedWalStorage`` avoids that rewrite by
+  splitting the append-only Write-Ahead Log into fixed-size numbered segment files:
 
       data_dir/
       ├── snapshot.dat          # Atomic snapshot (written via snapshot.tmp -> os.replace)
@@ -13,22 +14,33 @@ How this differs from single-file ``FileWalStorage``:
   Every record inside each ``.seg`` file uses the exact same CRC32-framed binary format as
   ``FileWalStorage``: ``[4B length][4B CRC32][UTF-8 JSON]``.
 
-Crash-safety rules:
-  1. **Active segment must hold HardState before deleting older segments**: when rolling over
-     to a fresh segment file, we immediately write the node's current ``(current_term,
-     voted_for)`` as the first record and flush it to disk. If a crash truncates that first
-     record back to 0 bytes, compaction explicitly seeds ``HardState`` into the active segment
-     before unlinking any older sealed segment, so deleting older segments can NEVER regress
-     term or lose a vote.
-  2. **Snapshot first, delete prefix second**: on compaction, ``snapshot.dat`` is atomically
-     replaced first. Only then do we unlink a contiguous prefix of older sealed segments whose
-     entries are all at or below ``snapshot.last_included_index``. Deleting only a contiguous
-     prefix guarantees we never remove a later ``truncate_from`` record while an earlier
-     segment it truncated is still on disk.
-  3. **Half-written tail vs. corruption**: only the *last* (active) segment is allowed to have
-     a cut-off record at the end of the file (from a power cut mid-append). Any cut-off record
-     in an older sealed segment — or any CRC32 mismatch in any segment — raises
-     ``WalCorruptionError``.
+Crash-safety rules (and why each one exists):
+  1. **Seed every new segment with ``HardState`` on rollover**:
+     ``HardState`` (``current_term`` and ``voted_for``) only changes during elections, so the
+     last record that wrote it might live way back in ``wal-00000001.seg``. If compaction later
+     deletes ``wal-00000001.seg``, a restarted node would forget its term and vote — violating
+     Raft Election Safety (it could vote twice in the same term!). Writing the latest
+     ``HardState`` as the first record of every new segment guarantees the surviving active
+     segment always knows the current term/vote. Even if a crash truncated a brand-new segment
+     back to 0 bytes, compaction explicitly writes ``HardState`` into the active segment before
+     unlinking any older sealed segment.
+  2. **Two-step compaction — swap ``snapshot.dat`` FIRST, unlink old segments SECOND**:
+     ``snapshot.dat`` is written to ``snapshot.tmp``, ``fsync``ed, and atomically swapped in
+     via ``os.replace`` *before* any ``.seg`` file is deleted. If power fails between Step 1
+     and Step 2, ``snapshot.dat`` is already safely on disk and ``load()`` ignores any older
+     already-snapshotted records still sitting in the un-deleted segments.
+  3. **Delete ONLY a contiguous prefix of older sealed segments**:
+     WAL records can include ``truncate_from`` rollbacks (when a follower discards uncommitted
+     conflicting entries). Suppose ``wal-00000001.seg`` holds entries 1-50, and
+     ``wal-00000002.seg`` holds ``truncate_from=40`` plus entries 40-100. If you ever deleted a
+     *later* segment containing a ``truncate_from`` while an *earlier* segment it overwrote
+     remained on disk, replay on restart would resurrect the deleted entries! Stopping deletion
+     at the first segment whose ``max_index > snapshot.last_included_index`` guarantees only a
+     strict prefix is removed, so every surviving truncation still runs after all earlier logs.
+  4. **Half-written tail vs. corruption**:
+     Only the *last* (active) segment is allowed to have a cut-off record at EOF (from a power
+     cut mid-append). Any cut-off record in an older sealed segment — or any CRC32 mismatch in
+     any segment — indicates real disk corruption and raises ``WalCorruptionError``.
 """
 
 from __future__ import annotations
@@ -230,14 +242,20 @@ class SegmentedWalStorage(BaseAsyncWalStorage):
         )
 
     def _delete_obsolete_segments(self, snapshot_index: LogIndex) -> None:
-        """Unlink a contiguous prefix of older sealed segments fully covered by the snapshot."""
+        """Unlink a contiguous prefix of older sealed segments fully covered by the snapshot.
+
+        We walk segments in strictly ascending sequence order and STOP immediately upon hitting
+        either the active segment or the first segment containing any entry above
+        ``snapshot_index``. Never skipping over a retained segment to delete a later one ensures
+        no ``truncate_from`` record is ever deleted while an earlier segment it truncated still
+        lives on disk.
+        """
         deleted_any = False
         for seq in sorted(self._segment_max_index):
             if seq >= self._active_seq:
                 break
             if self._segment_max_index[seq] > snapshot_index:
-                # Stop at the first segment containing entries after the snapshot so we never
-                # delete a later truncate_from record while an earlier segment still exists.
+                # Contiguous-prefix boundary: stop here so later segments stay intact.
                 break
             seg_path = self._dir / _segment_filename(seq)
             if seg_path.exists():
@@ -245,6 +263,7 @@ class SegmentedWalStorage(BaseAsyncWalStorage):
                 deleted_any = True
             del self._segment_max_index[seq]
         if deleted_any and self._fsync:
+            # Flush the directory so the unlinks persist across power loss.
             fsync_dir(self._dir)
 
     def _append_frame(
@@ -304,8 +323,10 @@ class SegmentedWalStorage(BaseAsyncWalStorage):
         next_snap = snapshot if snapshot is not None else self._cached_snapshot
 
         if snapshot is not None:
-            # Step 1: Atomically save snapshot.dat FIRST so a crash before segment deletion
-            # still recovers cleanly on restart.
+            # Step 1 (mandatory first step): Atomically write & swap snapshot.dat via
+            # snapshot.tmp -> fsync -> os.replace -> fsync_dir. If power fails before Step 3
+            # finishes deleting older .seg files, restart loads the new snapshot.dat and
+            # reconcile_snapshot_entries() cleanly ignores the leftover pre-snapshot segments.
             atomic_write_file(
                 self._dir,
                 self._snap_tmp_path,
@@ -314,9 +335,10 @@ class SegmentedWalStorage(BaseAsyncWalStorage):
                 fsync=self._fsync,
             )
             # Step 2: Guarantee the surviving active segment holds a durable HardState record
-            # before deleting any older sealed segments (even if a crash truncated a fresh
-            # active segment to 0 bytes). If the active segment itself holds only entries
-            # covered by the snapshot, roll to a fresh seeded segment so it can be unlinked too.
+            # BEFORE unlinking any older sealed segments (even if an earlier crash truncated a
+            # fresh active segment back to 0 bytes). If the active segment itself holds only
+            # entries <= snapshot.last_included_index, roll to a new HardState-seeded segment
+            # first so the old active segment becomes sealed and eligible for deletion too.
             active_max = self._segment_max_index.get(self._active_seq, 0)
             rolled = False
             if self._active_size > 0 and active_max <= snapshot.last_included_index:
@@ -343,7 +365,8 @@ class SegmentedWalStorage(BaseAsyncWalStorage):
                         entries,
                         effective_hard_state=next_hs,
                     )
-            # Step 3: Unlink obsolete sealed segments without rewriting remaining log entries.
+            # Step 3: Unlink the contiguous prefix of obsolete sealed segments in O(1) per
+            # file without rewriting any surviving post-snapshot log entries.
             self._delete_obsolete_segments(snapshot.last_included_index)
             self._cached_hard_state = next_hs
             self._cached_snapshot = next_snap

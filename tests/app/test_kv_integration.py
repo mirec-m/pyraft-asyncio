@@ -1,4 +1,11 @@
-"""Positive and negative integration tests for KVNode, KVClient, and RaftNode stub."""
+"""Positive and negative integration tests for KVNode, KVClient, and RaftNode stub.
+
+These tests run the KV application (`KVClient` + `KVNode` + `KVStateMachine`)
+against the in-memory `FakeRaftCluster` so we can deterministically verify
+distributed edge cases -- leader redirects, ambiguous write failures, retry
+deduplication (exactly-once semantics), concurrent CAS races, read-barrier
+guards, and error handling -- without waiting on real sockets or elections.
+"""
 
 from __future__ import annotations
 
@@ -31,6 +38,7 @@ from tests.app.conftest import KVClusterFixture
 
 
 async def test_crud_and_cas_lifecycle(kv_cluster: KVClusterFixture) -> None:
+    """Verify basic get/put/cas/delete lifecycle and that all 3 replicas converge."""
     client = KVClient(kv_cluster.kv_nodes, client_id="c1", retry_delay=0.0)
 
     assert await client.get("missing") is None
@@ -56,6 +64,7 @@ async def test_crud_and_cas_lifecycle(kv_cluster: KVClusterFixture) -> None:
 
 
 async def test_follower_redirect_and_leader_failover(kv_cluster: KVClusterFixture) -> None:
+    """Verify follower redirects, transparent failover to a new leader, and restart catch-up."""
     # Start client pointing at follower n2 first
     ordered_nodes = {
         "n2": kv_cluster.kv_nodes["n2"],
@@ -85,6 +94,15 @@ async def test_follower_redirect_and_leader_failover(kv_cluster: KVClusterFixtur
 async def test_ambiguous_commit_then_fail_retries_exactly_once(
     kv_cluster: KVClusterFixture,
 ) -> None:
+    """Verify client retries after commit-then-crash do NOT double-apply writes.
+
+    Why this matters: in a real cluster, a leader can commit and apply a write,
+    then crash before sending the response to the client. When `KVClient`
+    retries with the same `(client_id, seq_num)`, the state machine's session
+    cache must return the original result (e.g. `swapped=True` for CAS,
+    `existed=True` for DELETE) instead of re-executing the mutation and falsely
+    failing or allocating a second version.
+    """
     client = KVClient(kv_cluster.kv_nodes, client_id="c1", retry_delay=0.0)
 
     # PUT commits & applies, then raises LeadershipLostError -> retry must return SAME version=1
@@ -107,6 +125,12 @@ async def test_ambiguous_commit_then_fail_retries_exactly_once(
 
 
 async def test_duplicate_log_delivery_is_idempotent(kv_cluster: KVClusterFixture) -> None:
+    """Verify that even if the same command lands in the Raft log twice, it applies once.
+
+    Duplicate log entries can happen when a client retries while its original
+    proposal is still in flight. Session deduplication ensures the second entry
+    returns the cached response without altering the key a second time.
+    """
     client = KVClient(kv_cluster.kv_nodes, client_id="c1", retry_delay=0.0)
 
     kv_cluster.cluster.enable_duplicate_delivery_once()
@@ -120,6 +144,14 @@ async def test_duplicate_log_delivery_is_idempotent(kv_cluster: KVClusterFixture
 
 
 async def test_concurrent_clients_and_single_client_lock(kv_cluster: KVClusterFixture) -> None:
+    """Verify per-client serialization and mutual exclusion for racing CAS creates.
+
+    A single `KVClient` shares one monotonic `seq_num` counter, so concurrent
+    calls on the same client instance must serialize via its internal lock (so
+    two requests never arrive out of order and trigger `StaleSequenceError`).
+    Meanwhile, two independent clients racing `cas(..., expected_version=None)`
+    on the same key must have *exactly one* winner.
+    """
     c1 = KVClient(kv_cluster.kv_nodes, client_id="c1", retry_delay=0.0)
     c2 = KVClient(kv_cluster.kv_nodes, client_id="c2", retry_delay=0.0)
 
@@ -140,6 +172,7 @@ async def test_concurrent_clients_and_single_client_lock(kv_cluster: KVClusterFi
 async def test_validation_errors_fail_fast_without_raft_call(
     kv_cluster: KVClusterFixture,
 ) -> None:
+    """Invalid keys/values/versions must fail locally before wasting a Raft round-trip."""
     kv_cluster.cluster.step_down()  # Even with no leader, validation fails immediately
     client = KVClient(kv_cluster.kv_nodes, retry_delay=0.0)
 
@@ -158,6 +191,7 @@ async def test_validation_errors_fail_fast_without_raft_call(
 async def test_cluster_unavailable_when_no_leader_or_all_stopped(
     kv_cluster: KVClusterFixture,
 ) -> None:
+    """Client raises ClusterUnavailableError once retries exhaust with no reachable leader."""
     client = KVClient(kv_cluster.kv_nodes, max_retries=2, retry_delay=0.0)
 
     kv_cluster.cluster.step_down()
@@ -170,6 +204,12 @@ async def test_cluster_unavailable_when_no_leader_or_all_stopped(
 
 
 async def test_read_barrier_retry_and_stale_guard(kv_cluster: KVClusterFixture) -> None:
+    """Verify linearizable reads retry transient barrier timeouts and reject lagging state.
+
+    If a buggy Raft implementation returns a `read_barrier` index higher than
+    `state_machine.last_applied`, reading locally could serve stale data;
+    `KVNode.get()` must detect that contract violation and raise `RuntimeError`.
+    """
     client = KVClient(kv_cluster.kv_nodes, retry_delay=0.0)
     await client.put("k", b"v")
 
@@ -186,6 +226,7 @@ async def test_read_barrier_retry_and_stale_guard(kv_cluster: KVClusterFixture) 
 async def test_stale_sequence_raises_on_direct_node_submit(
     kv_cluster: KVClusterFixture,
 ) -> None:
+    """Submitting a seq_num older than the client's latest applied seq raises StaleSequenceError."""
     leader = kv_cluster.kv_nodes["n1"]
     await leader.put("k", b"v2", client_id="direct", seq_num=2)
     with pytest.raises(StaleSequenceError) as exc_info:
@@ -197,6 +238,7 @@ async def test_stale_sequence_raises_on_direct_node_submit(
 async def test_submit_failure_without_commit_and_redirect_without_hint(
     kv_cluster: KVClusterFixture,
 ) -> None:
+    """Verify retry on leaderless NotLeaderError and type guards against mismatched results."""
     client = KVClient(kv_cluster.kv_nodes, max_retries=3, retry_delay=0.0)
 
     # Transient non-commit failure followed by success
@@ -258,6 +300,7 @@ async def test_submit_failure_without_commit_and_redirect_without_hint(
 
 
 def test_client_constructor_validation(kv_cluster: KVClusterFixture) -> None:
+    """Verify KVClient rejects empty node maps and invalid retry/timeout/client_id arguments."""
     with pytest.raises(ValueError, match="nodes"):
         KVClient({})
     with pytest.raises(ValueError, match="max_retries"):
@@ -273,6 +316,7 @@ def test_client_constructor_validation(kv_cluster: KVClusterFixture) -> None:
 async def test_client_retries_with_positive_delay_and_non_leader_hint(
     kv_cluster: KVClusterFixture,
 ) -> None:
+    """Verify the sleep/backoff retry path when retry_delay > 0 and a leader hint is returned."""
     client = KVClient(kv_cluster.kv_nodes, max_retries=2, retry_delay=0.001)
     kv_cluster.cluster.fail_next_submit(NotLeaderError(leader_id="n1"))
     res = await client.put("delayed", b"ok")

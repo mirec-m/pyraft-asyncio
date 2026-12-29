@@ -1,4 +1,10 @@
-"""End-to-end tests for the interactive CLI demo (DemoCluster + DemoShell)."""
+"""End-to-end tests for the interactive CLI demo (DemoCluster + DemoShell).
+
+Exercises the single-process interactive CLI demo against a real asyncio Raft
+cluster to make sure user-facing command parsing, formatted output, leader
+failover, snapshotting, log catch-up, dynamic node add/remove, and error
+messages all work smoothly together.
+"""
 
 from __future__ import annotations
 
@@ -10,6 +16,7 @@ from raft import RaftConfig
 
 
 def _fast_config() -> RaftConfig:
+    """Return aggressive Raft timers so elections and failover finish in milliseconds."""
     return RaftConfig(
         heartbeat_interval_ms=30,
         election_timeout_min_ms=100,
@@ -18,6 +25,7 @@ def _fast_config() -> RaftConfig:
 
 
 async def test_demo_cli_kv_failover_snapshot_and_membership(tmp_path: Path) -> None:
+    """Walk through a full interactive demo session: CRUD, CAS, failover, snapshots, join/remove."""
     cluster = DemoCluster(num_nodes=3, data_dir=tmp_path / "demo", config=_fast_config())
     shell = DemoShell(cluster)
     await cluster.start()
@@ -94,6 +102,7 @@ async def test_demo_cli_kv_failover_snapshot_and_membership(tmp_path: Path) -> N
 
 
 async def test_demo_shell_handles_invalid_commands_gracefully(tmp_path: Path) -> None:
+    """Verify blank lines, malformed quotes, missing args, and bad node IDs return clean errors."""
     cluster = DemoCluster(num_nodes=1, data_dir=tmp_path / "single", config=_fast_config())
     shell = DemoShell(cluster)
     await cluster.start()

@@ -1,27 +1,43 @@
 """Non-blocking asyncio UDP transport with automatic datagram fragmentation and reassembly.
 
-Why UDP needs a tiny framing header for Raft:
-  UDP sends standalone packets ("datagrams") instead of a continuous byte stream. Most Raft
-  messages (heartbeats, votes, normal writes) easily fit inside a single UDP packet (~1,400 B),
-  but large snapshots or big catch-up batches can exceed UDP's maximum packet size.
+Why UDP needs a 14-byte framing header for Raft:
+  Unlike TCP's continuous byte stream, UDP sends standalone packets ("datagrams") with no
+  handshake, no retransmission, and no ordering guarantee — packets can be dropped, duplicated,
+  or arrive out of order. Most Raft RPCs (heartbeats, votes, small writes) easily fit inside a
+  single ~1,400-byte UDP packet (below the standard 1,500-byte Ethernet MTU), but large
+  ``InstallSnapshot`` chunks or big catch-up batches exceed a single datagram.
 
-  Every UDP packet therefore starts with a 14-byte header:
+  Every UDP datagram therefore starts with a 14-byte big-endian header:
 
       +----------+-----------+----------+----------+-----------+--------------------+
       | magic 2B | msg_id 4B | part 2B  | total 2B | crc32 4B  | payload bytes...   |
       |  b"RU"   | (uint32)  | (0..N-1) | (1..N)   | (slice)   | (<= chunk size)    |
       +----------+-----------+----------+----------+-----------+--------------------+
 
-  - **Fast path (total == 1)**: normal RPCs fit in one packet and are decoded immediately with
-    zero reassembly overhead.
-  - **Large messages (total > 1)**: ``send()`` splits oversized RPCs (such as snapshots or
-    large log batches) across multiple packets; the receiver reassembles them in memory.
-  - **Lost packets & memory safety**: UDP does not retransmit lost packets. Incomplete
-    multi-packet messages expire after ``reassembly_timeout_s`` (swept on each incoming
-    multi-part datagram and verified on lookup so stale fragments never splice across restarts),
-    and total buffered reassembly memory (including per-fragment overhead) is capped by both
+  - **Fast path (``total_parts == 1``)**: normal RPCs fit in one datagram and are decoded
+    immediately without touching the reassembly table.
+  - **Fragmentation & out-of-order reassembly (``total_parts > 1``)**:
+    ``send()`` slices an oversized RPC into ``total_parts`` packets that all share the same
+    ``msg_id``, each tagged with its ``part_idx`` (``0 .. total_parts - 1``) and per-slice
+    ``crc32``. Because UDP packets may arrive in *any* order (e.g., part 2, then 0, then 1),
+    the receiver stores each verified slice in ``entry.parts[part_idx]`` keyed by
+    ``(sender_addr, msg_id)``. As soon as ``len(entry.parts) == entry.total_parts``, it
+    stitches them back together in exact ``0 .. total_parts - 1`` order and decodes the RPC.
+  - **Dropped fragments & memory safety**:
+    UDP never retransmits lost packets; if even one fragment drops, the message cannot finish.
+    Incomplete entries expire automatically after ``reassembly_timeout_s`` (swept on incoming
+    multi-part datagrams and checked on lookup so stale fragments never splice across restarts),
+    and total buffered memory (including per-fragment Python dict overhead) is capped by
     ``max_inflight_reassemblies`` and ``max_reassembly_bytes``.
-  - **Clean error handling**: sending to a stopped peer on localhost triggers ICMP "port
+  - **Practical note on ``RaftConfig.snapshot_chunk_bytes`` over lossy UDP networks**:
+    Snapshot bytes are base64-encoded (~33% overhead) before fragmentation. At the default
+    ``snapshot_chunk_bytes = 1 MiB``, one ``InstallSnapshotRequest`` (~1.4 MB JSON/base64)
+    splits into **~1,000 UDP packets** (~1,386 B payload each). On a lossy WAN with even 1%
+    packet loss, the chance of all ~1,000 fragments surviving intact is ``0.99^1000 ~= 0.004%``,
+    so snapshot streaming will stall repeatedly. Over lossy networks, either lower
+    ``RaftConfig.snapshot_chunk_bytes`` (for example, 8-32 KiB) or use ``AsyncioTcpTransport``
+    so the OS TCP stack retransmits individual lost packets automatically.
+  - **Clean error handling**: sending UDP to a stopped localhost peer triggers ICMP "port
     unreachable" notifications via ``error_received()``; we count and ignore them cleanly.
 """
 
@@ -219,7 +235,13 @@ class AsyncioUdpTransport(Transport):
         await self.stop()
 
     def send(self, peer_id: NodeId, message: RpcMessage) -> None:
-        """Encode and send an RPC via UDP without waiting, splitting large messages into chunks."""
+        """Encode and send an RPC via UDP without waiting, fragmenting oversized messages.
+
+        Note: each fragment carries up to ``max_datagram_bytes - 14`` payload bytes (1,386 B
+        by default). A 1 MiB ``InstallSnapshot`` chunk (~1.4 MB after base64) therefore fans
+        out into ~1,000 UDP datagrams; lower ``RaftConfig.snapshot_chunk_bytes`` or use TCP
+        on lossy links so a single dropped datagram does not discard the whole chunk.
+        """
         addr = self._peer_addrs.get(peer_id)
         if addr is None or self._transport is None or self._stopping:
             self.dropped_count += 1
@@ -248,6 +270,7 @@ class AsyncioUdpTransport(Transport):
         if total_parts > 1:
             self.fragmented_count += 1
 
+        # Wrap-around 32-bit message ID shared by all fragments of this single RPC.
         self._next_msg_id = (self._next_msg_id + 1) & 0xFFFFFFFF
         msg_id = self._next_msg_id
 
@@ -263,12 +286,13 @@ class AsyncioUdpTransport(Transport):
                 return
 
     def _delete_reassembly(self, key: tuple[tuple[str, int], int]) -> None:
+        """Remove a reassembly entry and release its accounted bytes from the global budget."""
         entry = self._reassembly.pop(key, None)
         if entry is not None:
             self._reassembly_bytes = max(0, self._reassembly_bytes - entry.accounted_bytes)
 
     def _evict_stale_reassemblies(self, now: float) -> None:
-        """Drop expired incomplete messages from the oldest end of the OrderedDict."""
+        """Drop expired incomplete messages (e.g., lost fragment) from the oldest end."""
         cutoff = now - self._reassembly_timeout_s
         while self._reassembly:
             oldest_key, oldest_entry = next(iter(self._reassembly.items()))
@@ -278,6 +302,7 @@ class AsyncioUdpTransport(Transport):
                 break
 
     def _on_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        """Validate one incoming UDP datagram, reassemble out-of-order parts, and enqueue."""
         if self._stopping or len(data) < _HEADER_SIZE:
             return
         magic, msg_id, part_idx, total_parts, expected_crc = _HEADER_STRUCT.unpack(
@@ -320,6 +345,8 @@ class AsyncioUdpTransport(Transport):
             self._delete_reassembly(key)
             return
 
+        # Store this fragment at its part_idx slot (fragments can arrive in any order; duplicate
+        # deliveries of the same part_idx are ignored idempotently).
         if part_idx not in entry.parts:
             if entry.total_bytes + len(chunk) > self._max_message_bytes:
                 self._delete_reassembly(key)
@@ -342,6 +369,7 @@ class AsyncioUdpTransport(Transport):
             entry.accounted_bytes += part_cost
             self._reassembly_bytes += part_cost
 
+        # Once all parts 0..total_parts-1 have arrived, stitch them back in exact index order.
         if len(entry.parts) == entry.total_parts:
             self._delete_reassembly(key)
             full_payload = b"".join(entry.parts[i] for i in range(entry.total_parts))

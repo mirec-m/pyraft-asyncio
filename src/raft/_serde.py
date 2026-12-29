@@ -1,4 +1,10 @@
-"""Shared strict JSON/base64 LogEntry serialization helpers used by WAL and wire codec."""
+"""Shared strict JSON/base64 LogEntry serialization helpers used by WAL and wire codec.
+
+Both disk persistence (``raft.storage``) and peer-to-peer RPCs (``raft.transport.codec``) need
+to serialize ``LogEntry`` records without third-party dependencies. Keeping the encoder and
+strict validator here guarantees both layers agree on exact field names, integer ranges, and
+base64 encoding for arbitrary binary ``command`` bytes (JSON strings can only carry UTF-8 text).
+"""
 
 from __future__ import annotations
 
@@ -8,11 +14,13 @@ from typing import Any
 
 from raft.types import EntryKind, LogEntry
 
+# Cap protocol integers at signed 64-bit max (2^63 - 1) so malformed network/disk payloads
+# containing huge Python arbitrary-precision ints cannot waste memory or break interoperability.
 MAX_PROTOCOL_INT = (1 << 63) - 1
 
 
 def encode_log_entry_dict(entry: LogEntry) -> dict[str, Any]:
-    """Encode a ``LogEntry`` to a JSON-serializable dictionary."""
+    """Encode a ``LogEntry`` into a JSON-serializable dict with base64-encoded command bytes."""
     return {
         "index": entry.index,
         "term": entry.term,
@@ -27,7 +35,12 @@ def decode_log_entry_dict(
     error_cls: type[Exception] = ValueError,
     context: str = "Log entry",
 ) -> LogEntry:
-    """Decode and strictly validate a ``LogEntry`` dictionary."""
+    """Decode and strictly validate a ``LogEntry`` dictionary.
+
+    Raises ``error_cls`` (``WalCorruptionError`` for disk WALs, ``ValueError`` for network
+    RPCs) if any field is missing, has the wrong type, falls outside ``[0, MAX_PROTOCOL_INT]``,
+    or contains invalid base64.
+    """
     if not isinstance(raw_entry, dict):
         raise error_cls(f"{context} must be an object")
     idx = raw_entry.get("index")

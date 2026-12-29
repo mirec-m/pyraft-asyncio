@@ -1,4 +1,18 @@
-"""Unit and end-to-end Raft cluster tests for AsyncioUdpTransport."""
+"""Unit and end-to-end Raft cluster tests for AsyncioUdpTransport.
+
+UDP datagrams are connectionless and MTU-limited (commonly ~1200-1400 bytes to
+avoid IP fragmentation), yet Raft snapshots can be many kilobytes. To bridge
+that gap, `AsyncioUdpTransport` wraps every datagram in a 14-byte header:
+`[2B magic "RU"][4B msg_id][2B part_idx][2B total_parts][4B CRC32][chunk bytes]`
+
+This suite tests:
+1. Eager validation of constructor parameters and pre-start `bound_port` access.
+2. Single-datagram small RPCs and multi-datagram fragmentation/reassembly.
+3. Dropping corrupt headers/CRCs and evicting stale incomplete reassemblies so
+   dropped UDP packets never leak memory.
+4. A full 3-node Raft + KV cluster over UDP performing compaction and catching
+   up a lagging follower via fragmented `InstallSnapshot` RPCs.
+"""
 
 from __future__ import annotations
 
@@ -28,6 +42,14 @@ from raft import (
 
 
 def test_udp_transport_validation_and_bound_port_before_start() -> None:
+    """Verify invalid UDP transport bounds fail fast at construction time.
+
+    Why this matters:
+    A datagram size <= the 14-byte header leaves zero bytes for payload, and
+    non-positive timeouts or reassembly caps would break packet framing or
+    eviction at runtime. Failing in `__init__` makes misconfiguration obvious.
+    """
+    # 14 bytes equals the header size itself, leaving 0 bytes for chunk payload.
     with pytest.raises(ValueError, match="max_datagram_bytes"):
         AsyncioUdpTransport("n1", "127.0.0.1", 0, {}, max_datagram_bytes=14)
     with pytest.raises(ValueError, match="max_message_bytes"):
@@ -39,13 +61,20 @@ def test_udp_transport_validation_and_bound_port_before_start() -> None:
     with pytest.raises(ValueError, match="max_inflight_reassemblies"):
         AsyncioUdpTransport("n1", "127.0.0.1", 0, {}, max_inflight_reassemblies=0)
 
+    # Reading bound_port before start() has opened the socket must raise RuntimeError.
     t = AsyncioUdpTransport("n1", "127.0.0.1", 0, {})
     with pytest.raises(RuntimeError, match="not been started"):
         _ = t.bound_port
 
 
 async def test_udp_roundtrip_and_large_message_fragmentation() -> None:
-    """Small RPCs go in 1 packet; large snapshots fragment across many UDP packets cleanly."""
+    """Verify small RPCs use 1 datagram while large snapshots fragment and reassemble cleanly.
+
+    Why this matters:
+    Small heartbeats/votes should pay zero fragmentation overhead, while large
+    `InstallSnapshotRequest` payloads (containing arbitrary binary bytes) must
+    split cleanly across dozens of MTU-sized UDP packets and reassemble bit-for-bit.
+    """
     t1 = AsyncioUdpTransport("n1", "127.0.0.1", 0, {}, max_datagram_bytes=512)
     t2 = AsyncioUdpTransport("n2", "127.0.0.1", 0, {}, max_datagram_bytes=512)
     received: list[tuple[NodeId, RpcMessage]] = []
@@ -62,7 +91,7 @@ async def test_udp_roundtrip_and_large_message_fragmentation() -> None:
     try:
         t1.update_peer_addr("n2", ("127.0.0.1", t2.bound_port))
 
-        # 1. Small single-datagram RPC.
+        # 1. Small single-datagram RPC (fits easily inside 512 bytes).
         rv = RequestVoteRequest(
             term=3,
             candidate_id="n1",
@@ -97,7 +126,15 @@ async def test_udp_roundtrip_and_large_message_fragmentation() -> None:
 
 
 async def test_udp_drops_corrupt_packets_and_evicts_stale_fragments() -> None:
-    """Corrupt headers/CRCs are ignored; incomplete multi-part messages expire cleanly."""
+    """Verify corrupt datagrams are ignored and incomplete messages expire cleanly.
+
+    Why this matters:
+    UDP is open to random traffic, packet corruption, and lost fragments. If
+    missing fragments stayed in the reassembly buffer forever, a noisy network
+    or spoofed flood could leak memory until the node OOMed. Both capacity
+    eviction (`max_inflight_reassemblies`) and TTL expiry (`reassembly_timeout_s`)
+    keep memory strictly bounded while valid RPCs continue arriving.
+    """
     t_recv = AsyncioUdpTransport(
         "n2",
         "127.0.0.1",
@@ -123,29 +160,33 @@ async def test_udp_drops_corrupt_packets_and_evicts_stale_fragments() -> None:
         dest = ("127.0.0.1", t_recv.bound_port)
         t_send.update_peer_addr("n2", dest)
 
-        # Send garbage: short packet, wrong magic, bad CRC, out-of-range part index.
+        # Inject malformed datagrams directly via a raw UDP socket:
+        # 1) shorter than 14-byte header, 2) wrong magic "XX",
+        # 3) bad CRC32 checksum, 4) part_idx=5 >= total_parts=2.
         raw_sock.sendto(b"short", dest)
         raw_sock.sendto(struct.pack(">2sIHHI", b"XX", 1, 0, 1, 0) + b"{}", dest)
         raw_sock.sendto(struct.pack(">2sIHHI", b"RU", 2, 0, 1, 0xDEADBEEF) + b"{}", dest)
         raw_sock.sendto(struct.pack(">2sIHHI", b"RU", 3, 5, 2, 0) + b"{}", dest)
 
-        # Send 3 incomplete multi-part messages (missing part 1 of 2) to exercise capacity eviction.
+        # Send 3 incomplete 2-part messages (only part 0 arrives) to exceed max_inflight=2
+        # and verify capacity eviction drops the oldest incomplete entry (mid=10).
         for mid in (10, 11, 12):
             part = b"partial-payload"
             crc = zlib.crc32(part)
             raw_sock.sendto(struct.pack(">2sIHHI", b"RU", mid, 0, 2, crc) + part, dest)
 
+        # Wait past reassembly_timeout_s (0.05s) so entries 11 and 12 expire.
         await asyncio.sleep(0.08)
 
-        # Send a new multi-part fragment after TTL expiry -> stale entries 11 & 12 must evict,
-        # leaving only the newly arrived incomplete message (inflight_reassemblies == 1).
+        # Send a new incomplete fragment after TTL expiry -> triggers sweeping of stale
+        # entries 11 & 12, leaving only msg_id=99 buffered (inflight_reassemblies == 1).
         fresh_part = b"fresh-partial"
         raw_sock.sendto(
             struct.pack(">2sIHHI", b"RU", 99, 0, 2, zlib.crc32(fresh_part)) + fresh_part,
             dest,
         )
 
-        # Now send a valid RPC -> receiver must still be healthy and bounded.
+        # Now send a valid RPC -> receiver must still be healthy and deliver it intact.
         valid_msg = AppendEntriesRequest(
             term=1,
             leader_id="n1",
@@ -159,7 +200,7 @@ async def test_udp_drops_corrupt_packets_and_evicts_stale_fragments() -> None:
         assert received == [("n1", valid_msg)]
         assert t_recv.inflight_reassemblies == 1
 
-        # Unknown peer & oversized payload increment dropped_count without raising.
+        # Sending to an unregistered peer increments dropped_count without raising.
         before_drops = t_send.dropped_count
         t_send.send("unknown-peer", valid_msg)
         assert t_send.dropped_count == before_drops + 1
@@ -170,7 +211,15 @@ async def test_udp_drops_corrupt_packets_and_evicts_stale_fragments() -> None:
 
 
 async def test_udp_full_raft_kv_cluster_failover_and_snapshot_install(tmp_path: Path) -> None:
-    """3-node Raft + KV cluster over UDP handles writes, failover, compaction & InstallSnapshot."""
+    """Verify a 3-node Raft + KV cluster over UDP handles compaction and snapshot catch-up.
+
+    Why this matters:
+    Unit tests alone don't prove that UDP fragmentation interoperates with live
+    Raft elections, heartbeats, log compaction, and `InstallSnapshot` retries.
+    By forcing a 512-byte datagram ceiling and stopping a follower while the
+    leader compacts 20 large KV entries, the restarted follower can only catch
+    up if fragmented `InstallSnapshot` RPCs succeed end-to-end.
+    """
     node_ids: tuple[NodeId, ...] = ("n1", "n2", "n3")
     cfg = RaftConfig(
         heartbeat_interval_ms=30,
@@ -191,6 +240,7 @@ async def test_udp_full_raft_kv_cluster_failover_and_snapshot_install(tmp_path: 
     for t in transports.values():
         await t.start()
     try:
+        # Connect all 3 UDP transports to each other's ephemeral loopback ports.
         for nid, t in transports.items():
             for peer_id, peer_t in transports.items():
                 if peer_id != nid:
@@ -205,11 +255,12 @@ async def test_udp_full_raft_kv_cluster_failover_and_snapshot_install(tmp_path: 
 
         client = KVClient(kv_nodes, max_retries=30, retry_delay=0.05, request_timeout=2.0)
 
-        # Write enough keys to confirm healthy UDP replication.
+        # Write 5 initial keys to confirm healthy election and UDP replication.
         for i in range(5):
             await client.put(f"k-{i}", f"val-{i}".encode())
 
-        # Stop one follower (lagged node), then write 20 larger entries so leader compacts log.
+        # Stop one follower (lagged node), then write 20 larger entries so the leader
+        # crosses snapshot_threshold_entries=10 and discards old log entries.
         leader_id = next(nid for nid, rn in raft_nodes.items() if rn.status().role is Role.LEADER)
         lagged = next(nid for nid in node_ids if nid != leader_id)
         await raft_nodes[lagged].stop()
@@ -221,7 +272,8 @@ async def test_udp_full_raft_kv_cluster_failover_and_snapshot_install(tmp_path: 
             await client.put(f"big-{i}", big_val)
         assert raft_nodes[leader_id].status().snapshot_index >= 10
 
-        # Restart lagged follower over UDP -> must catch up via fragmented InstallSnapshot!
+        # Restart lagged follower on a fresh UDP port -> leader can no longer send old
+        # log entries and must stream a fragmented InstallSnapshot over UDP instead.
         t_new = AsyncioUdpTransport(lagged, "127.0.0.1", 0, {}, max_datagram_bytes=512)
         await t_new.start()
         transports[lagged] = t_new
@@ -246,6 +298,7 @@ async def test_udp_full_raft_kv_cluster_failover_and_snapshot_install(tmp_path: 
         raft_nodes[lagged] = rn_new
         kv_nodes[lagged] = KVNode(lagged, rn_new, sm_new)
 
+        # Poll until the restarted follower has installed the snapshot and caught up to big-19.
         for _ in range(80):
             if rn_new.status().snapshot_index >= 10 and sm_new.get_local("big-19") is not None:
                 break

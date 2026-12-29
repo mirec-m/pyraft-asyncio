@@ -1,4 +1,18 @@
-"""Clean protocol boundaries decoupling Raft core from app, storage, and transport."""
+"""Clean protocol boundaries decoupling Raft core from app, storage, and transport.
+
+Raft's consensus logic is completely independent of *what* application you are replicating,
+*how* bytes are written to disk, and *which* network protocol moves messages between nodes.
+This module defines those three pluggable boundaries as Python ``Protocol`` classes:
+
+  1. ``StateMachine`` — your application logic (e.g., a key-value store or lock service).
+  2. ``Storage`` — crash-safe disk persistence (e.g., ``FileWalStorage``,
+     ``SegmentedWalStorage``, or ``InMemoryStorage`` for tests).
+  3. ``Transport`` — peer-to-peer RPC networking (e.g., ``AsyncioTcpTransport`` or
+     ``AsyncioUdpTransport``).
+
+Any class that implements the matching methods satisfies the protocol structurally (no
+inheritance required).
+"""
 
 from __future__ import annotations
 
@@ -21,16 +35,29 @@ from raft.types import (
 class StateMachine(Protocol):
     """Deterministic application state machine driven by Raft log replay.
 
-    Contracts:
-      - Implementations MUST be synchronous and deterministic.
-      - ``apply(index, command)`` is called in strictly increasing ``index`` order, but
-        indices are **non-contiguous** because internal ``NOOP`` and ``CONFIG`` entries are
-        skipped (for example, the first user command typically arrives at ``index=2``).
-      - ``apply()``, ``snapshot()``, and ``restore()`` run directly on the ``asyncio`` event
-        loop thread inside ``RaftNode``; slow or blocking work stalls heartbeats and elections.
-      - On node restart without a snapshot, Raft replays entries starting from index ``1``;
-        callers must provide a fresh ``StateMachine`` instance rather than reusing one with
-        stale in-memory state.
+    Raft replicates a *command log*, not application state directly. Every node in the cluster
+    feeds the exact same sequence of committed commands into its own ``StateMachine``. For all
+    replicas to stay in sync, implementations MUST follow these contracts:
+
+      - **Strict determinism**: given the same initial state and the same command bytes,
+        ``apply()`` MUST produce the exact same state transition and return value on every
+        node — never depend on wall-clock time (``time.time()``), random numbers, external
+        network calls, or non-deterministic dict/set iteration.
+      - **Synchronous & fast**: ``apply()``, ``snapshot()``, and ``restore()`` run directly on
+        the ``asyncio`` event loop thread inside ``RaftNode``; slow or blocking work stalls
+        heartbeats and can trigger false elections.
+      - **Non-contiguous indices**: ``apply(index, command)`` is called in strictly increasing
+        ``index`` order, but indices have gaps because internal ``NOOP`` and ``CONFIG`` entries
+        also occupy log indices and are skipped (for example, the first user command typically
+        arrives at ``index=2`` right after the leader's election ``NOOP`` at ``index=1``).
+      - **Complete ``snapshot()`` / ``restore()`` round-trip**: ``snapshot()`` must serialize
+        the *entire* application state (including any client deduplication tables) into raw
+        bytes, and ``restore(last_included_index, data)`` must completely wipe any prior
+        in-memory state and replace it with ``data`` so a node restored from a snapshot at
+        index ``N`` is indistinguishable from one that replayed entries ``1..N``.
+      - **Fresh instance on restart**: when a node restarts without a snapshot, Raft replays
+        entries starting from index ``1``; callers must supply a clean ``StateMachine`` rather
+        than reusing an instance with leftover in-memory state.
     """
 
     def apply(self, index: LogIndex, command: bytes) -> bytes:
@@ -38,22 +65,28 @@ class StateMachine(Protocol):
         ...
 
     def snapshot(self) -> bytes:
-        """Serialize the complete current state machine state into bytes."""
+        """Serialize the complete current state machine state into deterministic bytes."""
         ...
 
     def restore(self, last_included_index: LogIndex, data: bytes) -> None:
-        """Replace state machine state with ``data`` at ``last_included_index``."""
+        """Completely replace state machine state with ``data`` at ``last_included_index``."""
         ...
 
 
 class Storage(Protocol):
-    """Crash-safe durable storage for Raft hard state, log entries, and snapshots."""
+    """Crash-safe durable storage for Raft HardState, log entries, and snapshots.
+
+    Raft's safety guarantees assume that once ``persist()`` returns, the saved ``HardState``
+    (term and vote), log entries, and snapshots will survive a sudden process crash or power
+    loss. Built-in disk backends (``FileWalStorage``, ``SegmentedWalStorage``) satisfy this by
+    writing CRC32-framed WAL records and calling ``os.fsync()`` on a dedicated I/O thread.
+    """
 
     async def load(self) -> PersistedState:
-        """Load durable hard state, snapshot, and log entries from storage.
+        """Load durable HardState, snapshot, and log entries from storage.
 
         MUST be called before ``persist()`` on any existing data directory so internal
-        caches and compaction state are hydrated.
+        caches, file handles, and compaction metadata are hydrated from disk.
         """
         ...
 
@@ -68,11 +101,14 @@ class Storage(Protocol):
 
         Contracts:
           - **Application order**: when multiple arguments are supplied in one call, they
-            MUST be applied in exact order: (1) ``hard_state``, (2) ``snapshot`` (dropping
-            entries ``<= snapshot.last_included_index``), (3) ``truncate_from`` (dropping
-            entries ``>= truncate_from``), (4) append ``entries``.
-          - **Durability before return (Figure 2)**: changes MUST be flushed/fsynced before
-            returning, because ``RaftNode`` immediately dispatches outbound RPCs afterward.
+            MUST be applied in exact order:
+              1. ``hard_state`` (update ``current_term`` / ``voted_for``),
+              2. ``snapshot`` (save snapshot and drop log entries ``<= last_included_index``),
+              3. ``truncate_from`` (drop conflicting suffix entries ``>= truncate_from``),
+              4. append ``entries``.
+          - **Durability before return (Figure 2)**: changes MUST be flushed and ``fsync``ed
+            before returning, because ``RaftNode`` immediately dispatches outbound RPCs
+            afterward that depend on this state being durable.
           - **Lifecycle**: ``load()`` MUST be called before ``persist()`` on existing storage.
         """
         ...
@@ -83,7 +119,20 @@ class Storage(Protocol):
 
 
 class Transport(Protocol):
-    """Non-blocking fire-and-forget peer RPC transport."""
+    """Non-blocking fire-and-forget peer RPC transport.
+
+    Raft is specifically designed to tolerate unreliable networks that drop, delay, duplicate,
+    or reorder messages. Therefore ``Transport`` intentionally keeps a minimal contract:
+
+      - **Never block the consensus loop**: ``send()`` is synchronous and must return
+        immediately (e.g., enqueue into a bounded per-peer buffer or fire a UDP datagram).
+        A slow or dead peer must never freeze communication with healthy peers.
+      - **Best-effort delivery**: silently dropping a message when a peer is unreachable or
+        its send queue is full (backpressure) is completely safe — Raft's heartbeat, election,
+        and replication timers automatically retransmit whatever is still needed.
+      - **Dynamic membership hooks**: ``update_peer_addr()`` and ``remove_peer_addr()`` allow
+        wiring up or tearing down peer endpoints when nodes join or leave the cluster.
+    """
 
     async def start(self) -> None:
         """Bind listening sockets and start background I/O tasks (idempotent)."""

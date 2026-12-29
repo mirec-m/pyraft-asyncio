@@ -1,22 +1,26 @@
-"""Asyncio runtime shell that connects RaftCore to real timers, disk, and network.
+"""Asyncio runtime shell ("actor") that connects Sans-I/O ``RaftCore`` to real I/O.
 
-How concurrency is kept safe:
-  ``RaftNode`` feeds every incoming event (network messages, timers, client requests) into a
-  single queue (``self._inbox``) and processes items **one at a time** in ``_actor_loop()``.
+How this module fits into the Sans-I/O architecture:
+  ``RaftCore`` (in ``raft.core``) is pure in-memory Python that never touches disk, sockets, or
+  clocks. ``RaftNode`` is the thin ``asyncio`` wrapper around it: it owns the real event-loop
+  timers, disk ``Storage``, network ``Transport``, and application ``StateMachine``.
 
-  Why not handle network messages directly when they arrive?
-  In ``asyncio``, whenever a coroutine pauses at ``await self.storage.persist(...)``, another
-  coroutine can run. If two messages were processed at the same time, message #2 could read or
-  reply with new state *before* message #1's term/vote finished writing to disk — breaking
-  Raft's core safety rule (always save ``currentTerm``, ``votedFor``, and log changes to disk
-  *before* sending any network reply).
+Why ``RaftNode`` uses a single-actor inbox queue (``self._inbox``):
+  In Python ``asyncio``, code runs cooperatively on one thread, which means every ``await``
+  (like ``await self.storage.persist(...)`` waiting for a disk ``fsync``) is a pause point
+  where another coroutine can jump in. If two incoming RPCs ran concurrently, RPC #2 could read
+  ``RaftCore``'s updated term or send a network reply *before* RPC #1 finished flushing its
+  term/vote to disk — violating Raft's fundamental Disk-Before-Network safety rule (Figure 2).
 
-  Using a one-at-a-time queue avoids that entire class of bugs:
+  Processing one inbox item at a time eliminates that entire class of race conditions:
     1. Public methods (``submit``, ``read_barrier``, ``add_server``, ``remove_server``,
-       ``compact_log``), timers, and network callbacks simply drop an item into ``_inbox``
-       and wait on a ``Future``.
-    2. ``_actor_loop`` pops one item, calls ``self._core.step(event)``, and runs the returned
-       actions in exact order — so disk writes always finish before any network messages go out.
+       ``compact_log``), timer callbacks, and incoming RPC callbacks do zero protocol work
+       themselves; they just drop an item into ``_inbox`` and (for client calls) await a
+       ``Future``.
+    2. ``_actor_loop()`` pulls one item at a time, calls ``self._core.step(event)``
+       synchronously, and executes the returned effects in exact order — so disk ``fsync``
+       (``PersistEffect`` at index 0) ALWAYS completes before any network packet leaves or
+       ``StateMachine.restore()`` mutates memory.
 """
 
 from __future__ import annotations
@@ -79,21 +83,35 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _default_clock_ms() -> int:
-    """Steady clock in whole milliseconds (never jumps backward if system time changes)."""
+    """Monotonic clock in whole milliseconds.
+
+    Uses ``time.monotonic()`` rather than wall-clock ``time.time()`` because NTP clock sync or
+    daylight-saving jumps can move wall-clock time backward or forward suddenly, which would
+    falsely trip election or Check-Quorum timeouts.
+    """
     return int(time.monotonic() * 1000)
 
 
 class _StopSignal:
-    """Sentinel placed into _inbox by stop() so it never collides with _EMPTY."""
+    """Unique sentinel placed into ``_inbox`` by ``stop()`` to wake and exit ``_actor_loop``.
+
+    Using a dedicated object (instead of ``None``) avoids ambiguity with empty slots during
+    group-commit proposal batching.
+    """
 
 
 class _EmptySlot:
-    """Sentinel indicating no item was peeked during proposal batching."""
+    """Unique sentinel meaning no non-proposal item was peeked ahead during batching."""
 
 
 @dataclass(frozen=True, slots=True)
 class _CompactRequest:
-    """Tagged inbox command requesting manual snapshot compaction on the actor loop."""
+    """Inbox command requesting a manual ``compact_log()`` snapshot on the actor loop.
+
+    Routed through ``_inbox`` (instead of running directly in the caller's coroutine) so
+    ``state_machine.snapshot()`` can never overlap with an in-progress ``state_machine.apply()``
+    or ``storage.persist()``.
+    """
 
     future: asyncio.Future[Snapshot | None]
 
@@ -204,15 +222,26 @@ class RaftNode(RaftNodeProtocol):
         return self._fatal_error
 
     async def start(self) -> None:
-        """Load persisted state, restore any snapshot, and start the actor loop (idempotent)."""
+        """Load persisted state, restore any saved snapshot, and start the actor loop.
+
+        Idempotent: calling ``start()`` on an already-running node is a safe no-op.
+
+        Startup snapshot recovery order:
+          1. Load ``PersistedState`` (hard state, saved snapshot, remaining log tail) from disk.
+          2. If a snapshot exists on disk, call ``state_machine.restore(...)`` BEFORE creating
+             ``RaftCore`` or starting ``_actor_loop``. Why? Because ``RaftCore`` initializes
+             ``commit_index = last_applied = snapshot.last_included_index`` — it assumes the
+             app's state machine already reflects everything inside the snapshot and will only
+             replay committed log entries strictly *after* that index.
+          3. Start ``_actor_loop`` and post ``StartEvent`` to arm the initial election timer.
+        """
         async with self._lifecycle_lock:
             if self._running:
                 return
             self._loop = asyncio.get_running_loop()
             persisted = await self.storage.load()
-            # Load any saved snapshot into the app's StateMachine BEFORE starting the main loop.
-            # RaftCore assumes everything up through snapshot.last_included_index is already loaded
-            # and will only send entries *after* that index to StateMachine.apply().
+            # Restore any persisted snapshot into the app's StateMachine BEFORE starting the
+            # actor loop (see docstring above).
             if persisted.snapshot is not None:
                 self.state_machine.restore(
                     persisted.snapshot.last_included_index,
@@ -314,8 +343,19 @@ class RaftNode(RaftNodeProtocol):
     async def read_barrier(self, timeout: float | None = None) -> LogIndex:
         """Confirm leadership and return a committed command index safe for linearizable reads.
 
-        Once this returns ``idx``, the local ``StateMachine`` has already applied every user
-        command committed prior to the call (``last_applied >= idx``).
+        Why a leader cannot just read straight from local memory:
+          A "linearizable" read must never return stale data (if write W completed before read R
+          started, R must see W). If a network partition silently cuts the current leader off
+          from the rest of the cluster, the majority side can elect a new leader and commit new
+          writes while the old isolated ("zombie") leader doesn't even know it was deposed.
+
+        How ``read_barrier()`` prevents stale reads:
+          With ReadIndex enabled (default, Dissertation §6.4), the leader confirms with a strict
+          majority (quorum) via a lightweight heartbeat round — without writing a log entry to
+          disk — that it is still the active leader, waits until its local ``StateMachine`` has
+          applied up through the recorded ``read_index``, and returns ``last_command_index``
+          (the highest user ``COMMAND`` index applied, skipping internal ``NOOP``/``CONFIG``
+          entries). Once this ``await`` returns, reading from ``self.state_machine`` is safe.
 
         Args:
             timeout: Optional timeout in **seconds**.
@@ -344,8 +384,13 @@ class RaftNode(RaftNodeProtocol):
     async def add_server(self, node_id: NodeId, timeout: float | None = None) -> tuple[NodeId, ...]:
         """Add a single voting member to the cluster (Ongaro Dissertation §4.1).
 
+        Adding only ONE server at a time guarantees that any majority (quorum) of the old
+        voter set overlaps with any majority of the new voter set, preventing two disjoint
+        leaders (split-brain) during the transition.
+
         Prerequisites: wire ``node_id``'s network address into peers' transports via
-        ``update_peer_addr()`` and start the joining node with ``join=True``.
+        ``update_peer_addr()`` and start the joining node with ``join=True`` (so it stays a
+        quiet follower until the leader replicates the ``CONFIG`` entry or snapshot to it).
 
         Args:
             node_id: Unique ID of the server to add.
@@ -365,8 +410,12 @@ class RaftNode(RaftNodeProtocol):
     ) -> tuple[NodeId, ...]:
         """Remove a single voting member from the cluster (Ongaro Dissertation §4.1).
 
+        Like ``add_server``, removing one voter at a time preserves quorum overlap. Leaders may
+        even remove themselves (§4.2.2): the leader stops counting itself toward the new
+        majority, commits the change on the remaining voters, notifies them, and steps down.
+
         Args:
-            node_id: Voting member ID to remove (leaders may remove themselves per §4.2.2).
+            node_id: Voting member ID to remove.
             timeout: Optional timeout in **seconds**.
 
         Returns:
@@ -407,11 +456,19 @@ class RaftNode(RaftNodeProtocol):
             self._config_waiters.pop(change_id, None)
 
     async def compact_log(self, timeout: float | None = None) -> Snapshot | None:
-        """Take a manual snapshot of all applied entries through the actor inbox loop.
+        """Manually snapshot all applied entries and compact the local log (Raft Paper §7).
 
-        Sending this through ``_inbox`` ensures the app's ``StateMachine`` isn't halfway through
-        applying a command when ``snapshot()`` runs, and serializes compaction with other disk
-        writes. Returns ``None`` if no new entries have been applied since the previous snapshot.
+        In Raft, each node takes snapshots *independently* (no cluster-wide coordination is
+        needed), either manually via this method or automatically once the log grows past
+        ``RaftConfig.snapshot_threshold_entries``.
+
+        Sending this request through ``_inbox`` guarantees two things:
+          1. The application ``StateMachine`` is never halfway through ``apply()`` when
+             ``snapshot()`` serializes its state.
+          2. Compaction's disk write is strictly serialized with every other ``storage.persist()``
+             call on the actor loop.
+
+        Returns ``None`` if no new entries have been applied since the previous snapshot.
 
         Args:
             timeout: Optional timeout in **seconds**.
@@ -474,12 +531,17 @@ class RaftNode(RaftNodeProtocol):
             self._heartbeat_timer = None
 
     def _fire_election_timeout(self, timer_generation: int) -> None:
+        # Stamp the event with the exact timer_generation that scheduled this callback.
+        # Even if the timer was reset right as this callback fired, RaftCore will see that
+        # timer_generation != self._election_timer_generation and safely drop the stale tick.
         if self._running:
             self._inbox.put_nowait(
                 ElectionTimeoutEvent(now_ms=self._clock_ms(), timer_generation=timer_generation)
             )
 
     def _fire_heartbeat_timeout(self, timer_generation: int) -> None:
+        # Same stale-timer protection as _fire_election_timeout: drops late ticks after a
+        # heartbeat reset or leader step-down.
         if self._running:
             self._inbox.put_nowait(
                 HeartbeatTimeoutEvent(now_ms=self._clock_ms(), timer_generation=timer_generation)
@@ -509,13 +571,19 @@ class RaftNode(RaftNodeProtocol):
     async def _run_compaction(
         self, *, fail_future: asyncio.Future[Snapshot | None] | None = None
     ) -> Snapshot | None:
-        """Save a snapshot of the app at ``last_applied`` and shrink the on-disk log (§7).
+        """Serialize the app state at ``last_applied`` and compact the on-disk log (§7).
 
-        Errors in ``state_machine.snapshot()`` happen *before* ``RaftCore`` mutates its log,
-        so for manual ``compact_log()`` requests (``fail_future is not None``) we fail that
-        future and keep the actor running. Once ``core.step(TakeSnapshotEvent)`` has compacted
-        in-memory state, any ``storage.persist()`` failure MUST propagate and terminate the
-        actor loop so memory never diverges from disk.
+        Two critical ordering & safety invariants:
+          1. **Only snapshot up to ``last_applied``**: uncommitted entries might still be rolled
+             back by a future leader, and committed entries above ``last_applied`` haven't been
+             fed to ``state_machine.apply()`` yet. Snapshotting exactly at ``last_applied``
+             guarantees the serialized bytes match the log index recorded in the snapshot.
+          2. **Run ``state_machine.snapshot()`` BEFORE ``core.step(TakeSnapshotEvent)``**:
+             If serializing the app state raises an error, ``RaftCore`` hasn't discarded any
+             log entries yet — so for manual ``compact_log()`` calls (``fail_future`` set) we
+             fail that caller's future and keep the node alive. Once ``core.step()`` has
+             compacted the in-memory log, any ``storage.persist()`` failure MUST propagate and
+             terminate the actor loop so RAM can never silently diverge from disk.
         """
         core = self._core
         if core is None:
@@ -584,9 +652,13 @@ class RaftNode(RaftNodeProtocol):
                         item.future.set_result(snap)
                     continue
 
-                # Opportunistic group-commit batching: if more client writes are already sitting in
-                # the inbox right behind this one, pack them into a single ClientProposalBatchEvent
-                # so they share one WAL fsync and one AppendEntries RPC (zero delay when idle).
+                # Opportunistic group-commit batching:
+                # Disk fsync (forcing bytes onto durable storage) is by far the slowest step in
+                # Raft (typically a few milliseconds). If multiple client writes are ALREADY
+                # queued back-to-back in _inbox right behind this one, pack them into a single
+                # ClientProposalBatchEvent so they share ONE WAL fsync and ONE AppendEntries RPC.
+                # Because we only drain already-queued items (no sleep/delay timer), single
+                # writes under low load pay zero extra latency.
                 if isinstance(item, ClientProposalEvent) and self._config.max_batch_size > 1:
                     batch: list[tuple[int, bytes]] = [(item.proposal_id, item.command)]
                     while len(batch) < self._config.max_batch_size:
@@ -598,7 +670,8 @@ class RaftNode(RaftNodeProtocol):
                             batch.append((nxt.proposal_id, nxt.command))
                         else:
                             # Stop batching at the first non-proposal item (RPC, timer, compact,
-                            # or _STOP) and process it on the very next turn in arrival order.
+                            # or _STOP) and stash it in pending_next so strict FIFO arrival order
+                            # is preserved on the very next loop turn.
                             pending_next = nxt
                             break
                     if len(batch) > 1:
@@ -612,8 +685,11 @@ class RaftNode(RaftNodeProtocol):
                 # discard any remaining entries (followers and prior-term commits never emit
                 # ProposalCommittedEffect).
                 step_applied_results: dict[LogIndex, bytes] = {}
-                # Run effects in the exact order RaftCore returned them: disk writes always come
-                # before network sends, and applying entries comes before waking waiting clients.
+                # Execute effects in the EXACT order RaftCore returned them:
+                #   1. PersistEffect (always index 0 when present) finishes disk fsync FIRST.
+                #   2. InstallSnapshotEffect / SendRpcEffect run only AFTER disk persistence.
+                #   3. ApplyEntriesEffect runs BEFORE ProposalCommitted / ReadBarrierReady /
+                #      ConfigChangeCommitted so client awaits observe the updated StateMachine.
                 for effect in effects:
                     match effect:
                         case PersistEffect():
@@ -624,8 +700,9 @@ class RaftNode(RaftNodeProtocol):
                                 snapshot=effect.snapshot,
                             )
                         case InstallSnapshotEffect():
-                            # Runs right after PersistEffect(snapshot=...), so the snapshot is
-                            # already safely on disk before we replace the app's in-memory state.
+                            # Disk-Before-Memory ordering: PersistEffect(snapshot=...) ran just
+                            # before this effect, so the snapshot is already durable on disk
+                            # before we overwrite the app's in-memory state.
                             self.state_machine.restore(
                                 effect.snapshot.last_included_index,
                                 effect.snapshot.data,
@@ -654,7 +731,7 @@ class RaftNode(RaftNodeProtocol):
                             self._cancel_heartbeat_timer()
                         case ApplyEntriesEffect():
                             # Only pass user COMMAND entries to the application StateMachine.
-                            # NOOP and CONFIG entries are internal to Raft itself.
+                            # NOOP and CONFIG entries are internal Raft coordination records.
                             for entry in effect.entries:
                                 if entry.kind is EntryKind.COMMAND:
                                     res = self.state_machine.apply(entry.index, entry.command)
@@ -680,9 +757,10 @@ class RaftNode(RaftNodeProtocol):
                                 )
                                 waiter.set_exception(err)
                         case ReadBarrierReadyEffect():
-                            # Return last_command_index (the highest user command index) rather
-                            # than the raw Raft log index, because NOOP/CONFIG entries are skipped
-                            # by the app's StateMachine and don't move its last_applied forward.
+                            # Return last_command_index (the highest user COMMAND index applied)
+                            # rather than the raw Raft log index: NOOP and CONFIG entries are
+                            # skipped by StateMachine.apply(), so the app's own applied index
+                            # only advances on COMMAND entries.
                             b_waiter = self._barrier_waiters.pop(effect.barrier_id, None)
                             if b_waiter is not None and not b_waiter.done():
                                 b_waiter.set_result(effect.last_command_index)
@@ -721,8 +799,9 @@ class RaftNode(RaftNodeProtocol):
                         case _:
                             assert_never(effect)
 
-                # Automatic log cleanup: if enough new entries have been applied since our last
-                # snapshot, take a snapshot now after all effects for this step have finished.
+                # Automatic per-node log compaction: once at least ``snapshot_threshold_entries``
+                # new entries have been applied since the previous snapshot, independently take a
+                # snapshot after all effects for this step have completed.
                 threshold = self._config.snapshot_threshold_entries
                 if (
                     self._running

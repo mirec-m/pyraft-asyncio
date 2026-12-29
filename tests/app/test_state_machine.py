@@ -1,4 +1,20 @@
-"""Unit and Hypothesis stateful model tests for KVStateMachine."""
+"""Unit and Hypothesis stateful model tests for KVStateMachine.
+
+In Raft, the replicated state machine must be 100% **deterministic**: given the
+exact same sequence of committed log entries, every replica must produce the
+exact same state and return values.
+
+This file verifies `KVStateMachine` at two levels:
+1. **Targeted unit tests**: CRUD version monotonicity, compare-and-swap (CAS)
+   create/update/conflict semantics, client-session deduplication (returning
+   cached replies for retried `(client_id, seq_num)` commands and flagging older
+   `seq_num`s as stale), and rejection of non-monotonic log indices or corrupt
+   command bytes.
+2. **Hypothesis stateful model testing (`KVModelStateMachine`)**: generates
+   hundreds of random sequences of puts, deletes, CAS ops, and duplicate replays
+   across 3 clients and 3 keys, asserting after *every single step* that
+   `KVStateMachine` matches a simple Python `dict` reference model.
+"""
 
 from __future__ import annotations
 
@@ -25,6 +41,7 @@ from kv_app.state_machine import KVStateMachine
 
 
 def test_crud_and_version_monotonicity() -> None:
+    """Verify put/delete return previous values and assign strictly increasing versions."""
     sm = KVStateMachine()
     assert sm.last_applied == 0
     assert sm.get_local("a") is None
@@ -46,6 +63,7 @@ def test_crud_and_version_monotonicity() -> None:
 
 
 def test_cas_create_update_and_conflict() -> None:
+    """Verify CAS handles create-if-absent (None), version mismatch, version match, and deleted."""
     sm = KVStateMachine()
 
     # Create-if-absent succeeds
@@ -71,6 +89,14 @@ def test_cas_create_update_and_conflict() -> None:
 
 
 def test_session_deduplication_and_stale_seq() -> None:
+    """Verify exactly-once session caching and stale-sequence detection per client_id.
+
+    Why this matters: if a client retries a committed PUT or CAS after a network
+    glitch, re-applying the command must return the *cached* original result
+    even if other clients modified the key in the meantime, and an out-of-order
+    older `seq_num` must be rejected with `StaleRequestResult` without mutating
+    the KV store.
+    """
     sm = KVStateMachine()
 
     # Initial PUT + duplicate replay must not allocate a new version or overwrite later state
@@ -97,6 +123,7 @@ def test_session_deduplication_and_stale_seq() -> None:
 
 
 def test_apply_rejects_non_monotonic_index_and_corrupt_bytes() -> None:
+    """Ensure apply() rejects repeated/decreasing Raft log indices and malformed command bytes."""
     sm = KVStateMachine()
     sm.apply(5, encode_command(PutCommand("k", b"v", "c1", 1)))
 
@@ -111,7 +138,13 @@ def test_apply_rejects_non_monotonic_index_and_corrupt_bytes() -> None:
 
 
 class KVModelStateMachine(RuleBasedStateMachine):
-    """Compare KVStateMachine against a simple reference dict under retries & replays."""
+    """Compare KVStateMachine against a simple reference dict under retries & replays.
+
+    Hypothesis's `RuleBasedStateMachine` picks random sequences of `@rule` methods
+    (put, delete, cas, replay_last) and shrinks any failing sequence down to the
+    minimal reproducing steps. Comparing the real implementation against a tiny
+    oracle (`self.model`) catches subtle state-transition and caching bugs.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -120,6 +153,8 @@ class KVModelStateMachine(RuleBasedStateMachine):
         self.next_version = 1
         self.log_index = 0
         self.client_next_seq: dict[str, int] = {"c1": 1, "c2": 1, "c3": 1}
+        # Remembers each client's most recent (command, encoded_result) so
+        # `replay_last` can simulate a duplicate retry at a new Raft log index.
         self.client_last_cmd: dict[str, tuple[KVCommand, bytes]] = {}
 
     @initialize()
@@ -141,6 +176,7 @@ class KVModelStateMachine(RuleBasedStateMachine):
         val=st.binary(max_size=16),
     )
     def do_put(self, cid: str, key: str, val: bytes) -> None:
+        """Apply a fresh PUT for `(cid, key)` and assert result/state match the model."""
         cmd = PutCommand(key=key, value=val, client_id=cid, seq_num=self._next_seq(cid))
         raw = self.sm.apply(self._next_idx(), encode_command(cmd))
         res = decode_result(raw)
@@ -159,6 +195,7 @@ class KVModelStateMachine(RuleBasedStateMachine):
         key=st.sampled_from(["a", "b", "c"]),
     )
     def do_delete(self, cid: str, key: str) -> None:
+        """Apply a fresh DELETE for `(cid, key)` and assert result/state match the model."""
         cmd = DeleteCommand(key=key, client_id=cid, seq_num=self._next_seq(cid))
         raw = self.sm.apply(self._next_idx(), encode_command(cmd))
         res = decode_result(raw)
@@ -175,6 +212,7 @@ class KVModelStateMachine(RuleBasedStateMachine):
         new_val=st.binary(max_size=16),
     )
     def do_cas(self, cid: str, key: str, expected: int | None, new_val: bytes) -> None:
+        """Apply a fresh CAS for `(cid, key)` and assert swap outcome matches the model."""
         cmd = CasCommand(
             key=key,
             expected_version=expected,
@@ -202,6 +240,7 @@ class KVModelStateMachine(RuleBasedStateMachine):
 
     @rule(cid=st.sampled_from(["c1", "c2", "c3"]))
     def replay_last(self, cid: str) -> None:
+        """Replay `cid`'s last command at a new log index; must return cached bytes unchanged."""
         if cid not in self.client_last_cmd:
             return
         cmd, prev_raw = self.client_last_cmd[cid]

@@ -1,29 +1,44 @@
-"""TCP network transport for Raft nodes using length-prefixed messages.
+"""TCP network transport for Raft nodes using length-prefixed framing.
 
-How messages are sent over the wire:
+Why TCP needs length-prefixed framing:
+    Unlike UDP (which delivers discrete packets), TCP exposes a **continuous byte stream**
+    with no built-in message boundaries. A single 500-byte ``write()`` might arrive at the
+    receiver in two separate reads of 200 and 300 bytes, or two back-to-back RPCs might arrive
+    glued together in one read. To recover exact RPC boundaries, every message is prefixed with
+    a 4-byte big-endian unsigned integer length header:
 
-    +--------------------+---------------------------------------------+
-    | frame_len (4B)     |   JSON/base64 encoded RPC (raft.transport)  |
-    | (big-endian uint)  |              (frame_len bytes)              |
-    +--------------------+---------------------------------------------+
+        +--------------------+---------------------------------------------+
+        | frame_len (4B)     |   JSON/base64 encoded RPC (raft.transport)  |
+        | (big-endian uint)  |              (frame_len bytes)              |
+        +--------------------+---------------------------------------------+
 
-Each node opens its own outgoing TCP connection to each peer, and listens on a server socket
-for incoming connections from peers.
+    The receiver simply calls ``reader.readexactly(4)`` to learn ``frame_len``, and then calls
+    ``reader.readexactly(frame_len)`` to collect the exact bytes of one complete RPC.
+
+Connection topology:
+    Each node opens one outgoing TCP connection per peer (managed by its own background
+    ``_sender_loop`` task) and listens on a server socket for incoming peer connections.
 
 Key design choices for Raft:
-  - **``send()`` never waits for the network**: if one peer is slow or unreachable, Raft must
-    not freeze while talking to healthy peers. ``send()`` drops the message into a fixed-size,
-    byte-capped queue for that peer and throws it away if the queue is full or the frame
-    exceeds ``max_frame_bytes``. Raft handles missing messages naturally on its timers.
-  - **Connect on demand & auto-reconnect**: each peer has a background ``_sender_loop`` task
-    that opens a TCP connection with bounded timeouts when messages arrive, closes the old
-    socket and reconnects on the next message if ``update_peer_addr()`` changes the peer's
-    address, and discards stale backlog frames on connection failure so retries send fresh
-    Raft state.
-  - **Clean shutdown order**: in Python 3.12+, ``server.wait_closed()`` waits until every open
-    client connection closes. Because peers keep their sockets open between messages, ``stop()``
-    cancels and waits for all sender and connection tasks *before* calling ``wait_closed()`` so
-    shutdown never hangs.
+  - **Fire-and-forget ``send()`` with per-peer bounded queues (backpressure)**:
+    A hung, slow, or network-partitioned peer must NEVER freeze the Raft actor loop while it
+    talks to healthy peers. ``send()`` is synchronous: it encodes the frame and pushes it into
+    that peer's bounded ``asyncio.Queue`` (capped by both ``max_queue_size`` message count and
+    ``max_queue_bytes`` total bytes). If the queue is full or the frame exceeds
+    ``max_frame_bytes``, ``send()`` drops the frame immediately and increments
+    ``dropped_count`` — Raft recovers naturally on its next heartbeat or election timer.
+  - **Lazy connect & automatic reconnection**:
+    Each peer's ``_sender_loop`` opens a TCP socket on demand when the first message arrives
+    (with ``connect_timeout_s``). On any connect/write/drain error or timeout, it immediately
+    aborts the dead socket (``transport.abort()``), flushes stale queued frames so retries send
+    up-to-date Raft state instead of old backlog, sleeps ``reconnect_delay_s``, and reconnects
+    automatically on the next message. Changing a peer's address via ``update_peer_addr()``
+    cancels and restarts that peer's sender loop so it connects to the new endpoint cleanly.
+  - **Clean shutdown order**:
+    In Python 3.12+, ``server.wait_closed()`` waits until every open incoming connection
+    handler finishes. Because peers keep sockets open between RPCs, ``stop()`` cancels and
+    awaits all sender and connection tasks *before* calling ``wait_closed()`` so shutdown never
+    hangs.
 """
 
 from __future__ import annotations
@@ -40,6 +55,7 @@ from raft.interfaces import Transport
 from raft.transport.codec import decode_rpc, encode_rpc
 from raft.types import NodeId, RpcMessage
 
+# 4-byte big-endian unsigned integer header giving the exact byte length of each TCP frame.
 _LEN_STRUCT = struct.Struct(">I")
 _MAX_UINT32 = (1 << 32) - 1
 _LOGGER = logging.getLogger(__name__)
@@ -236,7 +252,11 @@ class AsyncioTcpTransport(Transport):
         await self.stop()
 
     def send(self, peer_id: NodeId, message: RpcMessage) -> None:
-        """Queue an encoded RPC without waiting; drop on unknown peer, overflow, or oversize."""
+        """Enqueue a length-prefixed RPC without blocking (fire-and-forget).
+
+        Drops the message and increments ``dropped_count`` if the peer is unknown, the frame
+        exceeds ``max_frame_bytes``, or the peer's bounded queue is full (backpressure).
+        """
         queue = self._queues.get(peer_id)
         if queue is None or self._stopping:
             self.dropped_count += 1
@@ -254,6 +274,7 @@ class AsyncioTcpTransport(Transport):
                 peer_id,
             )
             return
+        # Prepend the 4-byte big-endian length prefix so the receiver knows the frame boundary.
         frame = _LEN_STRUCT.pack(len(payload)) + payload
         if self._queued_bytes.get(peer_id, 0) + len(frame) > self._max_queue_bytes:
             self.dropped_count += 1
@@ -269,6 +290,7 @@ class AsyncioTcpTransport(Transport):
         reader: asyncio.StreamReader,
         n: int,
     ) -> bytes:
+        """Read exactly ``n`` bytes from the TCP stream, bounding idle/stalled reads."""
         coro = reader.readexactly(n)
         if self._read_timeout_s is None:
             return await coro
@@ -279,7 +301,7 @@ class AsyncioTcpTransport(Transport):
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
-        """Read length-prefixed messages from one peer until the socket closes or errors."""
+        """Read length-prefixed frames from one incoming peer socket until closed or invalid."""
         task = asyncio.current_task()
         if len(self._conn_tasks) >= self._max_connections:
             _LOGGER.warning(
@@ -295,6 +317,7 @@ class AsyncioTcpTransport(Transport):
             self._conn_tasks.add(task)
         try:
             while not self._stopping:
+                # Step 1: Read the 4-byte length prefix to determine where the message ends.
                 try:
                     header = await self._read_exact_with_timeout(reader, _LEN_STRUCT.size)
                 except (asyncio.IncompleteReadError, TimeoutError, ConnectionError, OSError):
@@ -309,6 +332,7 @@ class AsyncioTcpTransport(Transport):
                         frame_len,
                     )
                     break
+                # Step 2: Read the exact frame_len payload bytes and decode the JSON RPC.
                 try:
                     payload = await self._read_exact_with_timeout(reader, frame_len)
                 except (asyncio.IncompleteReadError, TimeoutError, ConnectionError, OSError):
@@ -336,7 +360,7 @@ class AsyncioTcpTransport(Transport):
             self.dropped_count += 1
 
     async def _sender_loop(self, peer_id: NodeId) -> None:
-        """Send queued messages to one peer, connecting on demand and reconnecting on errors."""
+        """Background per-peer worker that connects on demand and auto-reconnects on errors."""
         queue = self._queues.get(peer_id)
         if queue is None:
             return
@@ -351,12 +375,14 @@ class AsyncioTcpTransport(Transport):
                 if self._stopping or peer_id not in self._peer_addrs:
                     break
 
+                # If the peer moved to a new (host, port), drop the old TCP connection first.
                 target_addr = self._peer_addrs[peer_id]
                 if writer is not None and connected_addr != target_addr:
                     self._abort_writer(writer)
                     writer = None
                     connected_addr = None
 
+                # Lazy connect: open the TCP socket only when there is actually a frame to send.
                 if writer is None:
                     host, port = target_addr
                     try:

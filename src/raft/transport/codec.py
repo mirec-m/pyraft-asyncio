@@ -1,4 +1,18 @@
-"""Stdlib JSON/base64 wire codec for Raft RPC messages."""
+"""Stdlib JSON/base64 wire codec for Raft RPC messages.
+
+Every peer-to-peer RPC (over either TCP or UDP) is serialized as a compact UTF-8 JSON object:
+
+    {"sender": "<sender_node_id>", "msg": {"type": "<short_tag>", ...fields...}}
+
+Because JSON strings only carry UTF-8 text, raw binary fields (``LogEntry.command`` and
+``InstallSnapshotRequest.data``) are base64-encoded.
+
+Why ``decode_rpc`` validates every field so strictly:
+    Network bytes are untrusted input — a buggy peer, misconfigured client, or corrupted packet
+    could send negative indices, booleans where ints are expected (in Python ``isinstance(True,
+    int)`` is ``True``), non-standard JSON floats (``NaN`` / ``Infinity``), or oversized ints.
+    Rejecting malformed messages at the codec boundary keeps ``RaftCore``'s invariants safe.
+"""
 
 from __future__ import annotations
 
@@ -25,10 +39,12 @@ from raft.types import (
 
 
 def _reject_json_constant(token: str) -> NoReturn:
+    """Reject non-standard JSON tokens (``NaN``, ``Infinity``, ``-Infinity``)."""
     raise ValueError(f"Non-standard JSON constant {token!r} is not allowed")
 
 
 def _require_str(raw: object, field: str, *, allow_empty: bool = True) -> str:
+    """Validate that ``raw`` is a ``str`` (and non-empty when ``allow_empty=False``)."""
     if not isinstance(raw, str):
         raise ValueError(f"Field {field!r} must be a str")
     if not allow_empty and not raw:
@@ -37,6 +53,7 @@ def _require_str(raw: object, field: str, *, allow_empty: bool = True) -> str:
 
 
 def _require_int(raw: object, field: str) -> int:
+    """Validate that ``raw`` is a true ``int`` (not ``bool``) in ``[0, MAX_PROTOCOL_INT]``."""
     # Use exact type check (not isinstance) because bool subclasses int in Python.
     if type(raw) is not int:
         raise ValueError(f"Field {field!r} must be an int")
@@ -46,6 +63,7 @@ def _require_int(raw: object, field: str) -> int:
 
 
 def _require_opt_int(raw: object, field: str) -> int | None:
+    """Validate that ``raw`` is ``None`` or a non-negative protocol ``int``."""
     if raw is None:
         return None
     if type(raw) is not int:
@@ -56,13 +74,14 @@ def _require_opt_int(raw: object, field: str) -> int | None:
 
 
 def _require_bool(raw: object, field: str) -> bool:
+    """Validate that ``raw`` is strictly a ``bool`` (not ``0`` or ``1``)."""
     if type(raw) is not bool:
         raise ValueError(f"Field {field!r} must be a bool")
     return raw
 
 
 def encode_rpc(sender: NodeId, message: RpcMessage) -> bytes:
-    """Serialize ``(sender, message)`` to UTF-8 JSON bytes."""
+    """Serialize ``(sender, message)`` to compact UTF-8 JSON bytes for wire transmission."""
     body: dict[str, Any]
     match message:
         case RequestVoteRequest():
@@ -128,7 +147,11 @@ def encode_rpc(sender: NodeId, message: RpcMessage) -> bytes:
 
 
 def decode_rpc(data: bytes) -> tuple[NodeId, RpcMessage]:
-    """Deserialize UTF-8 JSON bytes into ``(sender, RpcMessage)``."""
+    """Deserialize and strictly validate UTF-8 JSON wire bytes into ``(sender, RpcMessage)``.
+
+    Raises ``ValueError`` if the payload is not valid UTF-8 JSON, is missing required fields,
+    has unexpected types or out-of-range integers, or uses an unknown ``type`` tag.
+    """
     try:
         envelope = json.loads(data.decode("utf-8"), parse_constant=_reject_json_constant)
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:

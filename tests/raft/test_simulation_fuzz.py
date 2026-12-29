@@ -1,4 +1,24 @@
-"""Phase 4D: Large-scale seeded DES simulation fuzzing & Hypothesis shrinking tests."""
+"""Phase 4D: Large-scale seeded DES simulation fuzzing & Hypothesis shrinking tests.
+
+Discrete-Event Simulation (DES) runs an entire Raft cluster in a single thread
+with a deterministic virtual clock and pseudo-random network (`SimulatedCluster`).
+Because every random delay, packet drop, duplicate, partition, and crash is
+driven by an explicit `seed`, we can explore thousands of brutal fault
+interleavings in seconds -- and reproduce any failure bit-for-bit just by
+rerunning the failing seed.
+
+On every single step inside `SimulatedCluster`, `RaftInvariantMonitor` checks
+all Raft safety invariants (Election Safety, Log Matching, Leader Completeness,
+State Machine Safety, persist-before-send). This suite layers three stress
+tests on top:
+1. 40 seeded 5-node chaos runs verifying state convergence AND exact per-key
+   KV linearizability across puts, CAS, deletes, ReadIndex reads, partitions,
+   asymmetric link drops, crashes, restarts, and snapshots.
+2. 15 seeded dynamic membership runs growing a cluster 3 -> 4 -> 5 and removing
+   a voter (including leader self-removal) under drops and snapshots.
+3. A Hypothesis property-based test that generates random fault schedules and
+   automatically shrinks any failing schedule to a minimal reproducer.
+"""
 
 from __future__ import annotations
 
@@ -25,7 +45,16 @@ from tests.harness.linearizability import HistoryOp, check_kv_linearizability
 
 
 def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
-    """Execute one deterministic multi-fault chaos run and verify invariants + linearizability."""
+    """Execute one deterministic multi-fault chaos run and verify invariants + linearizability.
+
+    Simulates a 5-node cluster with all advanced Raft features enabled
+    (`pre_vote`, `use_read_index`, `check_quorum`) over a lossy/duplicating
+    network (12% drop, 12% duplicate, 3-35 ms latency). After `rounds` of random
+    client operations and injected faults, heals the network, reboots crashed
+    nodes, and asserts:
+    1. Every node converges to the exact same `KVStateMachine` snapshot bytes.
+    2. The full recorded client history is linearizable on every key.
+    """
     rng = random.Random(seed ^ 0x5A5A_1234)
     nodes = ("n1", "n2", "n3", "n4", "n5")
     cluster = SimulatedCluster(
@@ -54,11 +83,13 @@ def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
     client_seq: dict[str, int] = {"c1": 0, "c2": 0}
     history: list[HistoryOp] = []
     op_id = 0
-    # Track in-flight proposals & read barriers to close their intervals accurately.
+    # Track in-flight proposals & read barriers with their invocation timestamps so
+    # each HistoryOp has a tight [invoke_ns, complete_ns] real-time interval.
     inflight_props: dict[int, tuple[int, str, str, str, tuple[Any, ...], int]] = {}
     inflight_reads: dict[int, tuple[int, str, str, int]] = {}
 
     def _harvest_completed() -> None:
+        """Close intervals for any proposals or read barriers resolved since last round."""
         for pid in list(inflight_props):
             oid, target, key, kind, args, inv_ms = inflight_props[pid]
             if pid in cluster.committed_proposals:
@@ -81,7 +112,8 @@ def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
             elif pid in cluster.rejected_proposals:
                 reason, _ = cluster.rejected_proposals[pid]
                 if reason == "leadership_lost":
-                    # Ambiguous failure: may or may not have taken effect.
+                    # Ambiguous failure: the entry might have replicated to a majority
+                    # before leadership changed, so record it as indeterminate.
                     history.append(
                         HistoryOp(
                             op_id=oid,
@@ -99,6 +131,8 @@ def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
         for bid in list(inflight_reads):
             oid, target, key, inv_ms = inflight_reads[bid]
             if bid in cluster.ready_read_barriers:
+                # ReadIndex confirmed quorum leadership and applied up to read_index,
+                # so reading the target node's local KV state is linearizable.
                 sm = cluster.state_machines[target]
                 assert isinstance(sm, KVStateMachine)
                 val = sm.get_local(key)
@@ -115,6 +149,7 @@ def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
                 )
                 inflight_reads.pop(bid)
             elif bid in cluster.rejected_read_barriers:
+                # Rejected reads have no side effects and can simply be dropped from history.
                 inflight_reads.pop(bid)
 
     for step_idx in range(rounds):
@@ -154,6 +189,8 @@ def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
                 cmd_bytes = encode_command(DeleteCommand(key, cid, seq))
                 args = ()
             else:
+                # For CAS, bias 70% toward matching the current version so both winning
+                # and failing compare-and-swap paths get exercised thoroughly.
                 sm = cluster.state_machines[leader]
                 assert isinstance(sm, KVStateMachine)
                 cur = sm.get_local(key)
@@ -172,11 +209,13 @@ def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
             inflight_reads[bid] = (op_id, leader, key, cluster.now_ms)
 
         elif action == "partition":
+            # Split the 5 nodes into a 2-node minority and 3-node majority.
             shuffled = list(nodes)
             rng.shuffle(shuffled)
             cluster.partition(shuffled[:2], shuffled[2:])
 
         elif action == "asym":
+            # One-way packet blackhole (src -> dst dropped, dst -> src still works).
             src, dst = rng.sample(nodes, 2)
             cluster.drop_link(src, dst)
 
@@ -184,8 +223,9 @@ def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
             cluster.heal_all()
 
         elif action == "crash" and len(up_nodes) > 3:
+            # Keep at least 3 nodes up (majority of 5) so the cluster stays live.
             victim = rng.choice(up_nodes)
-            # Mark any pending ops submitted to crashed leader as indeterminate.
+            # Mark any pending ops submitted to the crashed node as indeterminate.
             for pid in list(inflight_props):
                 oid, target, key, kind, args, inv_ms = inflight_props[pid]
                 if target == victim:
@@ -211,6 +251,7 @@ def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
             cluster.restart_node(rng.choice(down_nodes))
 
         elif action == "snap" and up_nodes:
+            # Compact a random node's log to force InstallSnapshot when lagged peers return.
             target = rng.choice(up_nodes)
             core = cluster.node(target)
             if core.last_applied > core.snapshot_index:
@@ -287,6 +328,7 @@ def run_single_chaos_seed(seed: int, *, rounds: int = 25) -> None:
 
 @pytest.mark.parametrize("seed", list(range(40)))
 def test_seeded_des_chaos_fuzz_all_features(seed: int) -> None:
+    """Run 40 independent chaos seeds to catch rare election/replication/linearizability races."""
     run_single_chaos_seed(seed, rounds=25)
 
 
@@ -295,6 +337,16 @@ def test_seeded_des_chaos_fuzz_all_features(seed: int) -> None:
 
 @pytest.mark.parametrize("seed", list(range(15)))
 def test_seeded_membership_snapshot_chaos(seed: int) -> None:
+    """Stress dynamic cluster growth (3->4->5) and shrink (5->4) under drops and snapshots.
+
+    Why this matters:
+    Single-server membership changes interact subtly with log compaction and
+    elections: a newly added node (`join=True`) may receive its very first
+    membership list inside an `InstallSnapshot` rather than a `CONFIG` entry,
+    and removing the leader itself (exercised when `seed % 3 == 0`) requires
+    the outgoing leader to commit its own removal and step down cleanly so the
+    remaining 4 voters elect a successor.
+    """
     rng = random.Random(seed ^ 0xBEEF)
     cluster = SimulatedCluster(
         ("n1", "n2", "n3"),
@@ -314,7 +366,7 @@ def test_seeded_membership_snapshot_chaos(seed: int) -> None:
     cluster.start_all()
     assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=5_000)
 
-    # Anchor commit in current term
+    # Anchor commit in current term (Raft requires a current-term commit before config changes).
     p0 = cluster.submit_to_leader(f"m-init-{seed}".encode())
     assert cluster.run_until(lambda: p0 in cluster.committed_proposals, max_ms=5_000)
 
@@ -330,13 +382,14 @@ def test_seeded_membership_snapshot_chaos(seed: int) -> None:
     def _wait_prop_committed(prop_id: int) -> None:
         assert cluster.run_until(lambda: prop_id in cluster.committed_proposals, max_ms=5_000)
 
-    # Grow 3 -> 4 -> 5 while interleaving writes, snapshots, and transient drops
+    # Grow 3 -> 4 -> 5 while interleaving writes, snapshots, and transient drops.
     for new_id in ("n4", "n5"):
         cluster.spawn_joining_node(new_id)
         assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=5_000)
         leader = cluster.single_leader()
         assert leader is not None
-        # Occasionally snapshot leader right before adding new member
+        # Occasionally snapshot leader right before adding the new member so it has to
+        # catch up via InstallSnapshot (carrying the voters tuple in the snapshot header).
         if (
             rng.random() < 0.5
             and cluster.node(leader).last_applied > cluster.node(leader).snapshot_index
@@ -345,7 +398,7 @@ def test_seeded_membership_snapshot_chaos(seed: int) -> None:
             cluster.run_for_ms(30)
         cid = cluster.add_server(leader, new_id)
         _wait_cfg_done(cid)
-        # Retry once if rejected due to leadership change under drops
+        # Retry once if rejected due to a leadership change under packet drops.
         if cid in cluster.rejected_config_changes:
             assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=5_000)
             leader = cluster.single_leader()
@@ -356,7 +409,7 @@ def test_seeded_membership_snapshot_chaos(seed: int) -> None:
                 _wait_cfg_done(cid)
                 assert cid in cluster.committed_config_changes
 
-    # Remove 1 node (either a follower or the leader itself!)
+    # Remove 1 node: every 3rd seed removes the leader itself to exercise self-stepdown!
     assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=5_000)
     leader = cluster.single_leader()
     assert leader is not None
@@ -373,7 +426,7 @@ def test_seeded_membership_snapshot_chaos(seed: int) -> None:
     remaining = cluster.committed_config_changes[cid_rem][2]
     assert victim not in remaining
 
-    # Surviving voters elect a leader, commit a final command, and converge on voters & log
+    # Surviving 4 voters must elect a leader, commit a final command, and agree on voters & log.
     assert cluster.run_until(lambda: cluster.single_leader() in remaining, max_ms=8_000)
     final_leader = cluster.single_leader()
     assert final_leader in remaining
@@ -403,7 +456,14 @@ def test_seeded_membership_snapshot_chaos(seed: int) -> None:
     ),
 )
 def test_hypothesis_fault_schedule_invariants(seed: int, ops: list[str]) -> None:
-    """Any safety violation under any generated fault schedule shrinks automatically."""
+    """Any safety violation under any generated fault schedule shrinks automatically.
+
+    Why this matters:
+    Whereas fixed chaos seeds test long random runs, Hypothesis generates
+    arbitrary short fault sequences (`ops`) and -- if `RaftInvariantMonitor` or
+    final liveness recovery ever fails -- automatically shrinks `ops` down to
+    the smallest failing sequence (e.g., 4 steps), making debugging vastly easier.
+    """
     rng = random.Random(seed)
     nodes = ("n1", "n2", "n3")
     cluster = SimulatedCluster(
@@ -422,6 +482,7 @@ def test_hypothesis_fault_schedule_invariants(seed: int, ops: list[str]) -> None
     cluster.start_all()
     cluster.run_for_ms(250)
 
+    # Execute the Hypothesis-generated sequence of client ops and injected faults.
     for i, op in enumerate(ops):
         up = [n for n in nodes if cluster.is_up(n)]
         down = [n for n in nodes if not cluster.is_up(n)]
@@ -450,7 +511,7 @@ def test_hypothesis_fault_schedule_invariants(seed: int, ops: list[str]) -> None
 
         cluster.run_for_ms(rng.randint(30, 120))
 
-    # Heal & restart -> verify safety + liveness recovery (retrying if old leader steps down)
+    # Heal & restart -> verify safety + liveness recovery (retrying if old leader steps down).
     cluster.heal_all()
     for nid in nodes:
         if not cluster.is_up(nid):
@@ -478,5 +539,5 @@ def test_hypothesis_fault_schedule_invariants(seed: int, ops: list[str]) -> None
         lambda: all(cluster.node(n).last_applied >= final_idx for n in nodes),
         max_ms=5_000,
     )
-    # InvariantMonitor ran on every single step!
+    # InvariantMonitor ran automatically on every single DES step!
     assert cluster.single_leader() is not None

@@ -1,4 +1,38 @@
-"""Shared WAL framing, CRC32 recovery, atomic writes, and async executor base class."""
+"""Shared WAL framing, CRC32 recovery, atomic writes, and async executor base class.
+
+What is a Write-Ahead Log (WAL), and why append instead of rewriting in place?
+    If a database overwrites a file in place and the machine loses power halfway through, the
+    file ends up half-old and half-new — corrupted beyond repair. A **Write-Ahead Log (WAL)**
+    avoids this by appending each new state change as a self-contained record at the end of
+    the file and flushing it to disk *before* telling Raft the operation succeeded. Earlier
+    records are never modified, and sequential appends are also much faster on disk.
+
+Binary record frame layout (used for every WAL record and for ``snapshot.dat``):
+
+    +--------------------+--------------------+---------------------------+
+    | payload_len (4B)   |  CRC32 checksum    |     UTF-8 JSON payload    |
+    | (big-endian uint)  |  (4B big-endian)   |   (payload_len bytes)     |
+    +--------------------+--------------------+---------------------------+
+
+How framing + CRC32 separates a power-cut tail from real disk corruption:
+    - A **CRC32 checksum** is a fast 32-bit mathematical fingerprint of the payload bytes. If
+      even a single bit flips on disk, recomputing CRC32 will not match the stored header.
+    - If power fails mid-append at the end of the active WAL, the final record is cut off
+      (truncated header, truncated payload, or trailing all-zero preallocated bytes). Because
+      ``persist()`` never returned, Raft never sent an RPC promising that record — trimming
+      the incomplete tail back to the last complete record recovers cleanly.
+    - By contrast, if a *complete* record fails its CRC32 check (or an older sealed segment is
+      truncated), bytes already promised to Raft were corrupted, so we raise
+      ``WalCorruptionError`` rather than starting silently with corrupt consensus state.
+
+Why ``fsync`` on BOTH the file and its parent directory matters:
+    - ``file.flush()`` only moves bytes from Python's buffer into the OS kernel's RAM cache.
+    - ``os.fsync(file_fd)`` forces the OS and disk to flush the file's *contents* to physical
+      non-volatile storage so they survive power loss.
+    - On POSIX filesystems (ext4, XFS, APFS), creating a file or renaming a temp file over a
+      target (``os.replace``) modifies the *parent directory's* metadata separately. Calling
+      ``fsync_dir()`` ensures that directory entry update also survives a sudden power cut.
+"""
 
 from __future__ import annotations
 
@@ -34,6 +68,8 @@ from raft.types import (
     StorageClosedError,
 )
 
+# 8-byte binary header before every WAL record and snapshot payload:
+# ">II" = big-endian (4-byte unsigned payload_length, 4-byte unsigned CRC32 checksum).
 HEADER_STRUCT = struct.Struct(">II")  # (payload_length, crc32)
 WAL_FILENAME = "raft.wal"
 WAL_TMP_FILENAME = "raft.wal.tmp"
@@ -41,6 +77,7 @@ SNAP_FILENAME = "snapshot.dat"
 SNAP_TMP_FILENAME = "snapshot.tmp"
 SEGMENT_RE = re.compile(r"^wal-(\d{8,})\.seg$")
 
+# Safety caps preventing corrupt length headers from allocating gigabytes of RAM on startup.
 DEFAULT_MAX_RECORD_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 
@@ -50,7 +87,7 @@ class WalCorruptionError(RaftError):
 
 
 def frame(payload: bytes) -> bytes:
-    """Prefix ``payload`` with its 4-byte length and 4-byte unsigned CRC32 checksum."""
+    """Wrap ``payload`` with its 8-byte ``[payload_len][crc32]`` binary framing header."""
     crc = zlib.crc32(payload)
     return HEADER_STRUCT.pack(len(payload), crc) + payload
 
@@ -60,7 +97,12 @@ def encode_record(
     truncate_from: LogIndex | None,
     entries: Sequence[LogEntry],
 ) -> bytes:
-    """Serialize a WAL mutation batch into a single CRC32-framed binary record."""
+    """Serialize one atomic Raft persistence batch into a CRC32-framed WAL record.
+
+    One record captures a single ``PersistEffect``: an optional ``HardState`` update, an
+    optional ``truncate_from`` rollback index (when a follower overwrites conflicting entries),
+    and zero or more new ``LogEntry`` items.
+    """
     payload_obj: dict[str, Any] = {
         "hard_state": (
             {"current_term": hard_state.current_term, "voted_for": hard_state.voted_for}
@@ -229,7 +271,13 @@ def scan_wal_file(
     int,
     bool,
 ]:
-    """Scan all CRC32-framed records in ``path``, optionally trimming a torn EOF tail.
+    """Read and verify every CRC32-framed record in ``path``, optionally trimming a torn tail.
+
+    A **torn (incomplete) tail frame** happens when power is cut mid-append so the final record
+    at EOF is missing bytes (or ends in OS-zeroed blocks). When ``allow_torn_tail=True`` (the
+    active WAL file), we truncate the file back to ``valid_offset`` so future appends start on
+    a clean record boundary. When ``allow_torn_tail=False`` (older sealed segments that were
+    completely written and closed), any truncation is treated as corruption.
 
     Returns ``(decoded_records, valid_offset, had_hard_state)``.
     """
@@ -244,6 +292,7 @@ def scan_wal_file(
         while valid_offset < file_size:
             header = f.read(HEADER_STRUCT.size)
             if len(header) < HEADER_STRUCT.size:
+                # Fewer than 8 bytes remain at EOF: crash cut off the header mid-write.
                 if not allow_torn_tail:
                     raise WalCorruptionError(f"{label} is truncated at offset {valid_offset}")
                 torn_tail = True
@@ -268,6 +317,7 @@ def scan_wal_file(
                     f"exceeds max_record_bytes={max_record_bytes}"
                 )
             if valid_offset + HEADER_STRUCT.size + payload_len > file_size:
+                # Header claims more payload bytes than exist before EOF: crash mid-payload.
                 if not allow_torn_tail:
                     raise WalCorruptionError(
                         f"{label} has truncated payload at offset {valid_offset}"
@@ -294,7 +344,7 @@ def scan_wal_file(
             valid_offset += HEADER_STRUCT.size + payload_len
 
     if torn_tail:
-        # Chop off the incomplete final record so future appends start cleanly.
+        # Chop off the incomplete final record and fsync so future appends start cleanly.
         with path.open("r+b") as f:
             f.truncate(valid_offset)
             f.flush()
@@ -311,10 +361,15 @@ def reconcile_snapshot_entries(
 ) -> tuple[list[LogEntry], HardState]:
     """Reconcile replayed WAL entries with ``snapshot.dat`` after a mid-compaction crash.
 
-    If the WAL still contains an entry at ``snapshot.last_included_index`` whose term differs
-    from ``snapshot.last_included_term`` (Figure 13 #7 crash before truncation landed) or any
-    suffix entry with ``term < snapshot.last_included_term``, discard the conflicting suffix.
-    Also ensure ``hard_state.current_term`` never regresses below ``snapshot.last_included_term``.
+    Because compaction writes ``snapshot.dat`` *before* shrinking the WAL or unlinking older
+    segments, a crash between Step 1 and Step 2 leaves both the new snapshot and old WAL
+    entries on disk. On restart, this function cleanly drops any entries already covered by
+    the snapshot (``index <= snapshot.last_included_index``).
+
+    Edge case (Raft Paper Figure 13, step 7): if a follower installs a leader's snapshot while
+    its old WAL still holds a *conflicting* uncommitted entry at ``last_included_index`` (same
+    index, different term) or suffix entries from an older term, we discard the entire suffix.
+    We also ensure ``hard_state.current_term`` never regresses below ``last_included_term``.
     """
     if snapshot is None:
         return entries, hard_state
@@ -334,7 +389,13 @@ def reconcile_snapshot_entries(
 
 
 def fsync_dir(directory: Path) -> None:
-    """Flush the folder itself to disk so newly created or renamed files survive power loss."""
+    """Flush the parent directory metadata to disk so file creates/renames survive power loss.
+
+    On Linux/macOS filesystems, ``fsync``ing a file guarantees its *data blocks* hit disk, but
+    the filename pointer inside its containing folder is stored separately. Opening the
+    directory read-only and calling ``os.fsync()`` makes newly created, renamed, or unlinked
+    filenames durable across sudden power cuts.
+    """
     dir_fd = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(dir_fd)
@@ -350,7 +411,16 @@ def atomic_write_file(
     *,
     fsync: bool,
 ) -> None:
-    """Write to a temp file, flush to disk, atomically rename over target, then flush folder."""
+    """Atomically replace ``target_path`` using write-temp -> fsync -> ``os.replace`` -> fsync_dir.
+
+    Why we never overwrite ``target_path`` directly:
+        A power cut halfway through overwriting ``snapshot.dat`` or ``raft.wal`` would leave a
+        corrupted half-written file. Instead, we write the entire new contents to ``tmp_path``,
+        flush it to physical disk, and call ``os.replace(tmp_path, target_path)``. On POSIX
+        filesystems, renaming within the same directory is atomic: after a crash at any point,
+        ``target_path`` points to either the complete old file or the complete new file — never
+        a half-written mix.
+    """
     try:
         with tmp_path.open("wb") as f:
             f.write(data)
@@ -367,7 +437,7 @@ def atomic_write_file(
 
 
 def sweep_tmp_files(directory: Path) -> None:
-    """Remove stale ``*.tmp`` artifacts left behind by an earlier crash."""
+    """Remove leftover ``*.tmp`` files abandoned if power failed before ``os.replace()``."""
     for name in (WAL_TMP_FILENAME, SNAP_TMP_FILENAME):
         tmp_path = directory / name
         if tmp_path.exists():
@@ -377,8 +447,14 @@ def sweep_tmp_files(directory: Path) -> None:
 class BaseAsyncWalStorage(Storage, ABC):
     """Single-worker-thread async wrapper shared by ``FileWalStorage`` and ``SegmentedWalStorage``.
 
-    Using a 1-worker thread pool guarantees that back-to-back ``persist()`` calls execute in
-    strict FIFO order and internal caches/handles are touched by only one thread at a time.
+    Why a dedicated 1-thread ``ThreadPoolExecutor``?
+      1. **Never block asyncio**: Disk writes with ``os.fsync()`` routinely pause for 1-20 ms.
+         Running them directly inside an ``async def`` would freeze the entire event loop,
+         stalling heartbeats, network reads, and timers. Offloading to a worker thread keeps
+         ``asyncio`` responsive while awaiting disk completion.
+      2. **Strict FIFO ordering without locks**: Setting ``max_workers=1`` guarantees that
+         back-to-back ``persist()`` calls always hit disk in the exact order Raft requested
+         them, and only one thread ever touches the open file handle or in-memory caches.
     """
 
     def __init__(

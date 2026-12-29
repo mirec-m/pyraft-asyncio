@@ -1,30 +1,44 @@
-"""Pure Raft consensus logic with no direct network, disk, or timer I/O.
+"""Pure Sans-I/O Raft consensus engine — zero direct network, disk, or timer I/O.
 
-How this module works:
-  ``RaftCore`` never opens sockets, writes files, or sleeps. Instead, you feed it one event at
-  a time — ``core.step(event)`` — and it returns an ordered list of actions ("effects") for the
-  caller to carry out (save to disk, send a message, reset a timer, apply to the app, etc.).
-  Because it is 100% deterministic, the exact same engine runs inside:
+What "Sans-I/O" means and why we use it:
+  ``RaftCore`` is pure, deterministic, in-memory Python. It never opens a socket, calls
+  ``fsync``, or sleeps on a timer. Instead, the caller feeds it one event at a time via
+  ``core.step(event)`` (an incoming RPC, a timer tick, a client write, etc.) and ``step()``
+  returns an ordered list of instructions ("effects") for the caller to execute (persist to
+  disk, send an RPC, reset a timer, apply commands to the app). Because ``RaftCore`` has no
+  real I/O or wall-clock dependencies, the exact same consensus engine runs inside:
     - the real ``asyncio`` node (``raft.node.RaftNode``), and
-    - our fast in-memory simulator (``tests/harness/des.py``) for fault-injection testing.
+    - our fast deterministic simulator (``tests/harness/des.py``) for fault-injection testing.
 
-Two strict ordering rules in the list returned by ``step()``:
-  1. **Save to disk before sending messages (Figure 2)**: whenever ``current_term``,
-     ``voted_for``, log entries, or a snapshot change, ``_StepContext.finalize()`` inserts a
-     single atomic ``PersistEffect`` at index 0 so the caller flushes it to disk *before*
-     sending any network messages or replacing the app's state.
-  2. **Apply to the app before answering clients**: ``ApplyEntriesEffect`` always comes before
+Raft in one paragraph (for readers new to distributed consensus):
+  A Raft cluster keeps an identical replicated log of commands across N servers even when
+  servers crash or the network drops/splits messages. Time is divided into numbered elections
+  called **terms** (1, 2, 3...). In any term, at most one server wins a **quorum** (strict
+  majority: more than half of the voting servers) to become **LEADER**; everyone else is a
+  **FOLLOWER** (or briefly a **CANDIDATE** asking for votes). Clients send writes to the
+  leader, which appends them to its log and replicates them to followers; once a quorum stores
+  an entry from the current term, it is **committed** (permanent) and applied in log order to
+  each server's application ``StateMachine``.
+
+Two strict ordering rules in the effect list returned by ``step()``:
+  1. **Disk before network & memory (Figure 2)**: whenever ``current_term``, ``voted_for``,
+     log entries, or a snapshot change, ``_StepContext.finalize()`` inserts ONE atomic
+     ``PersistEffect`` at index 0 so the caller flushes it to disk (``fsync``) *before*
+     sending any network reply or calling ``StateMachine.restore()``.
+  2. **Apply to the app before waking clients**: ``ApplyEntriesEffect`` always comes before
      ``ProposalCommittedEffect``, ``ReadBarrierReadyEffect``, or
-     ``ConfigChangeCommittedEffect`` so the app has already run the command before the client's
-     ``await`` returns.
+     ``ConfigChangeCommittedEffect`` so the application has already executed the command
+     before the client's ``await`` returns.
 
 Spec references cited in comments below:
   - **Paper**: Ongaro & Ousterhout (2014), *In Search of an Understandable Consensus Algorithm
-    (Extended Version)* — Figures 2, 7, 8, 13 and §§5, 7, 8, 9.6.
+    (Extended Version)* — Figure 2 (core RPCs & state), Figure 7 (log divergence), Figure 8
+    (why leaders only directly commit current-term entries), Figure 13 (InstallSnapshot), and
+    §§5, 7, 8, 9.6.
   - **Dissertation**: Ongaro (2014), *Consensus: Bridging Theory and Practice* — §4.1 (adding
     or removing one server at a time), §4.2.2 (leader removing itself), §4.2.3 (ignoring
-    disruptive RequestVote from removed servers), §6.4 (ReadIndex), §9.6 (Pre-Vote and
-    Check-Quorum), plus the July 2015 membership-change erratum.
+    disruptive RequestVote from removed servers), §6.4 (ReadIndex linearizable reads), §9.6
+    (Pre-Vote and Check-Quorum), plus the July 2015 membership-change erratum.
   - **Students' Guide**: Jon Gjengset / MIT 6.824 *Students' Guide to Raft* — fast log conflict
     skipping and safely handling out-of-order ``AppendEntries`` messages.
 """
@@ -188,11 +202,14 @@ class RaftCore:
         self._pre_votes_granted: set[NodeId] = set()
         self._snapshot_rx = _SnapshotReceiver(max_bytes=self._config.max_snapshot_bytes)
 
-        # Ever-increasing timer generations (1, 2, 3...) so if an old, already-reset or cancelled
-        # timer callback fires late from the event queue, step() recognizes it and ignores it.
+        # Monotonic (strictly increasing: 1, 2, 3...) timer generations.
+        # Why needed: even if RaftNode cancels an asyncio TimerHandle when resetting a timer,
+        # a callback that already fired and landed in _inbox moments earlier will still be
+        # delivered to step(). Comparing event.timer_generation against these counters lets
+        # step() immediately spot and ignore stale timer ticks.
         self._election_timer_generation: int = 0
         self._heartbeat_timer_generation: int = 0
-        # When we last heard from a valid leader (used by Pre-Vote §9.6 & §4.2.3 lease guard).
+        # Timestamp of the last valid leader RPC (used by Pre-Vote §9.6 & §4.2.3 lease guard).
         self._last_leader_contact_ms: int | None = None
         self._recompute_config_from_log()
 
@@ -285,14 +302,22 @@ class RaftCore:
         )
 
     def step(self, event: RaftEvent) -> list[RaftEffect]:
-        """Process a single event synchronously and return ordered side effects."""
+        """Process one event synchronously (Sans-I/O) and return ordered side effects.
+
+        Every call creates a fresh ``_StepContext`` (``ctx``) that buffers any mutations to
+        hard state, log entries, or snapshots alongside outbound effects. At the end of
+        ``step()``, ``ctx.finalize(self.hard_state)`` guarantees that if anything durable
+        changed, ONE atomic ``PersistEffect`` is inserted at index 0 — so disk writes ALWAYS
+        complete before any ``SendRpcEffect`` or ``InstallSnapshotEffect`` executes.
+        """
         ctx = _StepContext()
         match event:
             case StartEvent():
                 self._arm_election_timer(ctx)
             case ElectionTimeoutEvent():
-                # Ignore stale timer generations, leader ticks, and non-voting/removed nodes (a
-                # node that is not in _voters must never start elections or bump cluster terms).
+                # Drop stale timer ticks (timer_generation mismatch), ticks while we are
+                # already LEADER, and ticks on non-voting/removed nodes (a server not in
+                # _voters must never start elections or bump cluster terms).
                 if (
                     event.timer_generation == self._election_timer_generation
                     and self._role is not Role.LEADER
@@ -303,12 +328,14 @@ class RaftCore:
                     else:
                         self._start_election(event.now_ms, ctx)
             case HeartbeatTimeoutEvent():
+                # Drop stale heartbeat ticks (e.g., queued right before stepping down).
                 if (
                     event.timer_generation == self._heartbeat_timer_generation
                     and self._role is Role.LEADER
                 ):
                     if self._check_quorum_lost(event.now_ms):
-                        # Leader lost contact with a majority; step down quietly (§9.6).
+                        # Check-Quorum (§9.6): we haven't heard from a majority within an
+                        # election window, so we are likely partitioned -> step down quietly.
                         self._become_follower(self._current_term, leader_id=None, ctx=ctx)
                         self._arm_election_timer(ctx)
                     else:
@@ -333,10 +360,24 @@ class RaftCore:
     # --- Internal helpers ---
 
     def _quorum(self) -> int:
+        """Return the strict majority ("quorum") size: more than half of the voting servers.
+
+        Uses Python integer floor division ``//`` (e.g., ``3 // 2 + 1 == 2``,
+        ``5 // 2 + 1 == 3``). Requiring a strict majority guarantees that any two quorums in
+        the same voter list overlap by at least one server — which makes it impossible for two
+        separate leaders to win the same term ("split-brain") and guarantees any new leader
+        intersects the majority that committed previous entries.
+        """
         return len(self._voters) // 2 + 1
 
     def _voters_at(self, target_index: LogIndex) -> tuple[NodeId, ...]:
-        """Compute active voters as of target_index (used for snapshots)."""
+        """Compute the exact voting membership active at ``target_index``.
+
+        When taking a snapshot at ``target_index``, we are about to delete all log entries up
+        through ``target_index`` — including any past ``CONFIG`` membership entries. Storing
+        the result of ``_voters_at(target_index)`` inside the ``Snapshot`` ensures a restarted
+        node or a follower catching up via ``InstallSnapshot`` still knows who the voters are.
+        """
         snap = self._log_state.snapshot
         voters = snap.voters if (snap is not None and snap.voters) else self._initial_voters
         for entry in self._log_state.real_entries():
@@ -366,12 +407,12 @@ class RaftCore:
             )
 
     def _recompute_config_from_log(self, *, grace_now_ms: int | None = None) -> None:
-        """Apply the latest voter list found in our snapshot + log.
+        """Replay snapshot + kept log to activate the newest ``CONFIG`` voter list.
 
-        Per Dissertation §4.1, a node switches to a new voter list the moment the ``CONFIG``
-        entry is added to its log — NOT when it commits. Re-scanning on startup, snapshot
-        install, or truncation covering ``_latest_config_index`` automatically undoes an
-        uncommitted config change if a new leader overwrites it.
+        Per Dissertation §4.1, a server switches to a new voter list immediately when a
+        ``CONFIG`` entry is appended to its log — NOT when it commits. Re-scanning on startup,
+        snapshot install, or a log truncation that wipes ``_latest_config_index`` automatically
+        rolls back an uncommitted membership change if a new leader overwrites it.
         """
         snap = self._log_state.snapshot
         if snap is not None and snap.voters:
@@ -387,8 +428,13 @@ class RaftCore:
         self._apply_config(voters, cfg_idx, grace_now_ms=grace_now_ms)
 
     def _is_log_up_to_date(self, last_log_index: LogIndex, last_log_term: Term) -> bool:
-        """Raft §5.4.1: candidate's log is at least as up-to-date if its last term is higher,
-        or terms match and its log is at least as long.
+        """Check Raft §5.4.1 election restriction: is the candidate's log as fresh as ours?
+
+        A log is "at least as up-to-date" if its last entry has a higher term, OR if both logs
+        end with the same term and the candidate's log is at least as long. Refusing votes to
+        behind candidates guarantees that anyone who wins a majority MUST already hold every
+        entry committed in earlier terms (because every committed entry lives on a majority,
+        and two majorities must overlap by at least one voter).
         """
         my_term = self._log_state.last_term
         if last_log_term != my_term:
@@ -398,9 +444,10 @@ class RaftCore:
     def _has_recent_leader(self, now_ms: int) -> bool:
         """True if we heard from a valid leader within ``election_timeout_min_ms``.
 
-        Uses ``min_ms`` (the shortest time any healthy follower can time out) so rejecting
-        disruptive Pre-Votes or non-voter RequestVotes inside this window never delays real
-        failovers.
+        Used by Pre-Vote (§9.6) and the removed-server RequestVote guard (§4.2.3). Uses
+        ``min_ms`` (the shortest time any healthy follower can time out) so rejecting
+        disruptive vote requests from partitioned/removed nodes inside this window never
+        delays a genuine failover when the real leader actually crashes.
         """
         if self._role is Role.LEADER:
             return True
@@ -409,11 +456,14 @@ class RaftCore:
         return (now_ms - self._last_leader_contact_ms) < self._config.election_timeout_min_ms
 
     def _check_quorum_lost(self, now_ms: int) -> bool:
-        """Check-Quorum (§9.6): True if the leader hasn't heard from a majority recently.
+        """Check-Quorum (§9.6): True if the leader lost contact with a majority of voters.
 
-        Uses ``election_timeout_max_ms`` (rather than ``min_ms``) to avoid false step-downs
-        from brief network jitter while still stepping down a partitioned leader within one
-        election window.
+        Why this matters: if a leader is silently isolated by a network partition, the rest of
+        the cluster elects a new leader, but the isolated ("zombie") leader would never receive
+        a higher-term RPC and would stay LEADER forever, hanging client requests. Check-Quorum
+        makes the leader step down on its own if fewer than a quorum of voters replied within
+        ``election_timeout_max_ms`` (using ``max_ms`` avoids false step-downs from brief
+        network jitter while still stepping down within one election timeout window).
         """
         if not self._config.check_quorum or self._leader is None:
             return False
@@ -429,12 +479,18 @@ class RaftCore:
         return active < self._quorum()
 
     def _next_election_timeout_ms(self) -> int:
+        """Pick a randomized election timeout so followers don't all start elections at once."""
         return self._rng.randint(
             self._config.election_timeout_min_ms,
             self._config.election_timeout_max_ms,
         )
 
     def _arm_election_timer(self, ctx: _StepContext) -> None:
+        """Bump ``_election_timer_generation`` and ask the runtime to reset the election timer.
+
+        Incrementing the monotonic counter invalidates any older ``ElectionTimeoutEvent`` that
+        might already be queued in ``RaftNode._inbox`` from before this reset.
+        """
         self._election_timer_generation += 1
         ctx.emit(
             ResetElectionTimerEffect(
@@ -444,6 +500,7 @@ class RaftCore:
         )
 
     def _arm_heartbeat_timer(self, ctx: _StepContext) -> None:
+        """Bump ``_heartbeat_timer_generation`` and schedule the next leader heartbeat tick."""
         self._heartbeat_timer_generation += 1
         ctx.emit(
             ResetHeartbeatTimerEffect(
@@ -458,10 +515,14 @@ class RaftCore:
         leader_id: NodeId | None,
         ctx: _StepContext,
     ) -> None:
-        """Step down to FOLLOWER, discarding leader state and rejecting pending client calls.
+        """Step down to FOLLOWER, wiping leader state and failing any in-flight client calls.
 
-        Marks ``ctx.mark_hard_state_dirty()`` whenever ``current_term`` advances so ``step()``
-        is guaranteed to emit a ``PersistEffect`` before any outbound RPCs.
+        When ``term > self._current_term``, updates ``current_term``, resets ``voted_for`` to
+        ``None`` (we haven't voted in the new term yet), and flags ``ctx.mark_hard_state_dirty()``
+        so ``ctx.finalize()`` emits a ``PersistEffect`` at index 0 before any outbound RPCs.
+        If we were LEADER, we also increment ``_heartbeat_timer_generation`` and cancel the
+        heartbeat timer so late ticks are ignored, and reject all waiting clients with
+        ``leadership_lost`` so they don't hang until timeout.
         """
         prev_leader = self._leader
         if term > self._current_term:
@@ -524,11 +585,16 @@ class RaftCore:
                 )
 
     def _start_pre_vote(self, ctx: _StepContext) -> None:
-        """Run a §9.6 Pre-Vote check ("would you vote for me?") without bumping our term.
+        """Run a §9.6 Pre-Vote dry run ("would you vote for me?") without bumping our term.
 
-        Stays a FOLLOWER and writes nothing to disk (including when Pre-Vote replies arrive).
-        If this node is cut off from a healthy cluster, peers say "no" without increasing
-        anyone's term — preventing a reconnecting node from forcing unnecessary re-elections.
+        Why Pre-Vote exists:
+          Without Pre-Vote, a server cut off from a healthy cluster times out repeatedly and
+          keeps incrementing its ``current_term`` (e.g., from 5 to 100). When the network heals,
+          its first RPC at term 100 forces the healthy leader at term 5 to step down, causing
+          an unnecessary cluster outage. With Pre-Vote, a timed-out follower first asks peers
+          at ``term = current_term + 1`` with ``pre_vote=True`` while staying a FOLLOWER and
+          writing NOTHING to disk. Healthy peers reject it without bumping anyone's term; only
+          if a majority says "yes" does this node start a real election.
         """
         self._role = Role.FOLLOWER
         self._leader_id = None
@@ -549,7 +615,13 @@ class RaftCore:
             ctx.emit(SendRpcEffect(peer_id=peer, message=req))
 
     def _start_election(self, now_ms: int, ctx: _StepContext) -> None:
-        """Become a CANDIDATE, save new term + self-vote to disk, and ask peers for votes."""
+        """Become a CANDIDATE, persist the new term + self-vote, and request votes (Fig 2).
+
+        Saving ``(current_term, voted_for=self._node_id)`` via ``ctx.mark_hard_state_dirty()``
+        before sending ``RequestVoteRequest`` ensures that even if we crash and reboot during
+        the election, we remember our self-vote and cannot vote for another candidate in the
+        same term.
+        """
         self._current_term += 1
         self._role = Role.CANDIDATE
         self._leader_id = None
@@ -577,7 +649,18 @@ class RaftCore:
             ctx.emit(SendRpcEffect(peer_id=peer, message=req))
 
     def _become_leader(self, now_ms: int, ctx: _StepContext) -> None:
-        """Initialize leader state, optionally append a §8 NOOP entry, and send heartbeats."""
+        """Initialize leader state, optionally append a §8 NOOP entry, and send heartbeats.
+
+        Why Raft appends an empty ``NOOP`` entry on election (§8, Figure 8, §6.4, §4.1):
+          1. **Figure 8 safety**: a leader is forbidden from directly committing log entries
+             left over from *older* terms. Appending and committing a current-term ``NOOP``
+             indirectly commits any uncommitted older-term entries safely.
+          2. **Fast ReadIndex reads (§6.4)**: the leader must commit at least one entry in its
+             own term before answering read barriers so its ``commit_index`` is up to date.
+          3. **Dynamic membership (July 2015 erratum)**: committing a current-term entry
+             unlocks ``add_server`` / ``remove_server`` immediately without waiting for a
+             client write to arrive first.
+        """
         self._role = Role.LEADER
         self._leader_id = self._node_id
         self._pre_voting = False
@@ -622,13 +705,21 @@ class RaftCore:
         *,
         force_resend: bool = False,
     ) -> None:
-        """Stream the compacted snapshot to ``peer`` in chunks of ``snapshot_chunk_bytes``.
+        """Stream our compacted snapshot to ``peer`` using stop-and-wait chunking (Fig 13).
 
-        Tracks ``(snapshot_index, offset)`` in ``leader.snapshot_in_flight`` so:
-          - Normal proposals do not duplicate an already in-flight chunk.
-          - Heartbeat retries (``force_resend=True``) re-send the *current* chunk rather than
-            restarting from byte 0 (preventing livelock on multi-chunk transfers).
-          - If a newer snapshot replaced the old one, transfer restarts cleanly at offset 0.
+        How stop-and-wait chunked streaming works:
+          Instead of sending a potentially multi-megabyte snapshot in one huge RPC, we slice
+          ``snap.data`` into ``snapshot_chunk_bytes`` pieces, send ONE chunk at ``offset``,
+          and wait for the follower to reply with ``next_offset`` before sending the next.
+
+        Why ``leader.snapshot_in_flight[peer]`` tracks ``(snapshot_index, offset)``:
+          - Normal client proposals (``force_resend=False``) see that a chunk is already in
+            flight for this snapshot and return early instead of flooding duplicate chunks.
+          - Periodic heartbeat retries (``force_resend=True``) re-send only the *current*
+            chunk at ``offset`` instead of restarting from byte 0 — preventing livelock on
+            multi-chunk transfers when a single packet is dropped.
+          - If this leader takes a newer local snapshot mid-transfer, ``snap.last_included_index``
+            no longer matches ``existing[0]``, so the transfer cleanly restarts at offset 0.
         """
         leader = self._leader
         snap = self._log_state.snapshot
@@ -674,7 +765,18 @@ class RaftCore:
         heartbeat_ctx: int | None = None,
         force_heartbeat: bool = False,
     ) -> None:
-        """Send log entries to a peer (or stream our snapshot if that peer fell too far behind)."""
+        """Send log entries (or a snapshot chunk if too far behind) to a single follower.
+
+        Probing vs. Pipelining:
+          - **Probing** (``peer_probing[peer] == True``): right after election, after a log
+            mismatch, or during snapshot transfer, we do NOT yet know where this peer's log
+            agrees with ours. We send an RPC without advancing ``next_index`` and wait for
+            a reply so we don't blast entries a diverging follower would just reject.
+          - **Pipelining** (``pipeline=True`` and ``peer_probing[peer] == False``): once the
+            peer confirms a match, we optimistically advance ``next_index`` immediately after
+            sending and allow up to ``max_inflight_msgs`` batches in flight simultaneously,
+            so high-throughput writes don't stall waiting one network round-trip per batch.
+        """
         leader = self._leader
         if leader is None:
             return
@@ -757,12 +859,18 @@ class RaftCore:
         return notified
 
     def _maybe_advance_commit_index(self, ctx: _StepContext) -> bool:
-        """Advance commit_index once a majority holds an entry from our current term (§5.4.2).
+        """Advance ``commit_index`` once a quorum stores an entry from our current term (§5.4.2).
 
-        Scanning backwards finds the newest index ``n`` stored on a majority of voters. We ONLY
-        check entries where ``term == current_term`` (the Figure 8 rule): directly committing an
-        older-term entry is unsafe because a future leader could still overwrite it. Once ``n``
-        commits, every earlier entry before ``n`` is guaranteed safe and commits too.
+        Why Raft's **Figure 8 rule** only directly commits entries from ``self._current_term``:
+          Imagine an older-term entry at index 2 was replicated to a majority of servers, but
+          never committed before its leader crashed. Even if a new leader sees that entry on a
+          majority, a future leader from an intermediate term could still overwrite index 2
+          with a different entry (Raft Paper Figure 8). Therefore, a leader NEVER commits an
+          older-term entry just by counting replicas. Instead, it scans backwards for the
+          highest index ``n`` where ``term_at(n) == self._current_term`` and a strict majority
+          has ``match_index >= n``. Once that current-term entry commits, Raft's election
+          restriction guarantees no future leader can lack ``n`` — which safely locks in every
+          earlier entry ``1..n-1`` too!
         """
         leader = self._leader
         if leader is None:
@@ -800,7 +908,23 @@ class RaftCore:
             self._start_read_index_round(barrier_id, ctx)
 
     def _start_read_index_round(self, barrier_id: int, ctx: _StepContext) -> None:
-        """Confirm leadership via a heartbeat round so a read needs no log write (§6.4)."""
+        """Confirm leadership via a quorum heartbeat round without a log write (§6.4 ReadIndex).
+
+        Why a leader cannot safely serve a linearizable read straight from local memory:
+          If a network partition silently isolated this leader, the majority side may have
+          already elected a new leader and committed newer writes. Reading straight from this
+          "zombie" leader's memory would return stale data.
+
+        How ReadIndex solves this cheaply (zero disk writes):
+          1. Record ``read_index = self._commit_index`` (we already know this leader committed
+             at least one current-term entry, so ``commit_index`` includes all prior commits).
+          2. Bump ``read_index_round_seq`` to get a unique ``round_id`` and broadcast a
+             heartbeat tagged with ``heartbeat_ctx=round_id`` to every peer.
+          3. Once a strict majority (quorum) replies in our current term with
+             ``heartbeat_ctx >= round_id``, we know no newer leader could have been elected
+             before we recorded ``read_index``. Once ``last_applied >= read_index``, the read
+             barrier completes with ``last_command_index``.
+        """
         leader = self._leader
         if leader is None:
             return
@@ -822,7 +946,18 @@ class RaftCore:
         self._send_append_entries_to_all(ctx, heartbeat_ctx=round_id, force_heartbeat=True)
 
     def _complete_ready_read_index(self, ctx: _StepContext) -> None:
-        """Emit ReadBarrierReadyEffect for any ReadIndex rounds that already satisfy quorum."""
+        """Emit ``ReadBarrierReadyEffect`` for any ReadIndex rounds that have quorum + apply.
+
+        A ReadIndex barrier is safe to release only once BOTH conditions hold:
+          1. A strict majority (quorum) of current voters acknowledged a heartbeat from this
+             round or later (proving we were still the active leader when ``read_index`` was
+             captured).
+          2. ``self._last_applied >= read_index`` (proving the local ``StateMachine`` has
+             actually applied every write committed up through ``read_index``).
+        Note that we return ``self._last_applied_command_index`` rather than raw ``read_index``
+        because internal ``NOOP`` and ``CONFIG`` entries are skipped by the app's
+        ``StateMachine``.
+        """
         leader = self._leader
         if leader is None or not leader.read_index_pending:
             return
@@ -849,7 +984,12 @@ class RaftCore:
         heartbeat_ctx: int,
         ctx: _StepContext,
     ) -> None:
-        """Count a peer's heartbeat reply toward any ReadIndex rounds waiting for confirmation."""
+        """Count a peer's current-term reply toward any ReadIndex rounds waiting on quorum.
+
+        Because ``heartbeat_ctx`` is monotonic, a reply carrying a newer ``heartbeat_ctx``
+        (``>= round_id``) proves the peer still recognized us as leader at an even *later*
+        moment — so it safely satisfies all earlier waiting ReadIndex rounds too.
+        """
         leader = self._leader
         if (
             leader is None
@@ -865,7 +1005,18 @@ class RaftCore:
         self._complete_ready_read_index(ctx)
 
     def _apply_committed(self, ctx: _StepContext) -> None:
-        """Hand newly committed entries to the app first, then wake up any waiting clients."""
+        """Deliver newly committed entries to the app FIRST, then wake waiting clients.
+
+        Ordering invariant: ``ApplyEntriesEffect`` is always emitted *before* any
+        ``ProposalCommittedEffect``, ``ReadBarrierReadyEffect``, or
+        ``ConfigChangeCommittedEffect`` so ``RaftNode`` runs ``state_machine.apply()`` before
+        resolving the caller's ``Future``.
+
+        Tracks ``_last_applied_command_index`` separately from ``_last_applied`` because
+        ``NOOP`` and ``CONFIG`` entries live in Raft's log but are NOT passed to the user's
+        ``StateMachine``. Also verifies ``expected_term == entry.term`` before reporting
+        success, in case a different leader overwrote that index before we regained leadership.
+        """
         if self._commit_index <= self._last_applied:
             return
         to_apply = self._log_state.slice_inclusive(self._last_applied + 1, self._commit_index)
@@ -939,6 +1090,19 @@ class RaftCore:
                     )
 
     def _handle_read_barrier(self, event: ReadBarrierEvent, ctx: _StepContext) -> None:
+        """Serve a linearizable read barrier via ReadIndex (§6.4) or a NOOP log entry fallback.
+
+        With ``use_read_index=True`` (default):
+          - Rejects non-leaders immediately (``not_leader``).
+          - If this brand-new leader has not yet committed any entry in its own term, queues
+            the request in ``read_index_waiting_commit`` until its startup ``NOOP`` (or first
+            write) commits — guaranteeing ``commit_index`` reflects all committed writes from
+            prior leaders before we capture ``read_index``.
+          - Otherwise starts a quorum heartbeat round via ``_start_read_index_round()``.
+        With ``use_read_index=False``:
+          - Appends and replicates a dummy ``NOOP`` entry through the normal log path (simpler,
+            but incurs one WAL disk write per read).
+        """
         leader = self._leader
         if self._role is not Role.LEADER or leader is None:
             ctx.emit(
@@ -1000,7 +1164,13 @@ class RaftCore:
         event: ClientProposalBatchEvent,
         ctx: _StepContext,
     ) -> None:
-        """Append, persist, and replicate a batch of client proposals in one disk flush & RPC."""
+        """Append, persist, and replicate a group-committed batch of client commands.
+
+        ``RaftNode`` opportunistically groups consecutive client writes already sitting in its
+        inbox into one ``ClientProposalBatchEvent``. Recording all of them into ``ctx`` in a
+        single ``step()`` means they share ONE ``PersistEffect`` (one disk ``fsync``) and ONE
+        ``AppendEntriesRequest`` per peer, dramatically improving throughput under concurrency.
+        """
         if not event.proposals:
             return
         leader = self._leader
@@ -1038,7 +1208,25 @@ class RaftCore:
         self._send_append_entries_to_all(ctx)
 
     def _handle_take_snapshot(self, event: TakeSnapshotEvent, ctx: _StepContext) -> None:
-        """Drop all log entries up through last_included_index and replace them with a snapshot."""
+        """Compact all log entries up through ``last_included_index`` into a durable snapshot.
+
+        Each node snapshots independently (no cluster coordination required), triggered either
+        manually by ``RaftNode.compact_log()`` or automatically once ``last_applied`` advances
+        ``snapshot_threshold_entries`` beyond ``snapshot_index``.
+
+        Safety invariants enforced here:
+          - **Never snapshot uncommitted or unapplied entries**: rejects any index above
+            ``self._last_applied`` so a snapshot can never bake in an entry that might later
+            be rolled back or hasn't yet been applied to ``StateMachine``.
+          - **Preserve cluster membership**: computes ``_voters_at(idx)`` and embeds it inside
+            ``Snapshot.voters`` so deleting old ``CONFIG`` log entries never loses track of
+            which servers are voters.
+          - **Invalidate stale streaming offsets**: clears ``leader.snapshot_in_flight`` so any
+            peer mid-transfer cleanly restarts from offset 0 of the newer snapshot.
+          - **Sentinel replacement + durability**: ``_log_state.compact(snap)`` replaces the
+            dropped prefix with a sentinel at ``_entries[0]`` and ``ctx.record_snapshot(snap)``
+            emits a ``PersistEffect`` at index 0.
+        """
         idx = event.last_included_index
         if idx <= self._log_state.snapshot_index:
             return
@@ -1061,7 +1249,31 @@ class RaftCore:
         ctx.record_snapshot(snap)
 
     def _handle_config_change(self, event: ConfigChangeEvent, ctx: _StepContext) -> None:
-        """Add or remove a single voting server (Dissertation §4.1 + July 2015 Erratum)."""
+        """Add or remove ONE voting server safely (Dissertation §4.1 + July 2015 Erratum).
+
+        Why single-server changes work without two-phase joint consensus:
+          Changing cluster membership by at most 1 server guarantees that any strict majority
+          of the old voter set overlaps with any strict majority of the new voter set by at
+          least one server (e.g., going 3 -> 4: old quorum 2 + new quorum 3 > 4, so they MUST
+          overlap), making split-brain impossible.
+
+        Two mandatory safety guardrails enforced before appending a ``CONFIG`` entry:
+          1. **July 2015 Erratum (``committed_in_current_term``)**: a newly elected leader MUST
+             commit at least one entry from its own term before proposing a membership change.
+             Otherwise, a subtle edge case with uncommitted configs from older terms can allow
+             two disjoint quorums in the same term.
+          2. **One change at a time (``_latest_config_index > _commit_index``)**: we refuse a
+             second membership change until the previous ``CONFIG`` entry commits; overlapping
+             two uncommitted changes could effectively shift membership by 2 servers at once
+             and break quorum overlap.
+
+        Activation & self-removal (§4.1 & §4.2.2):
+          The new voter set takes effect immediately upon appending the ``CONFIG`` entry (not
+          waiting for commit). If the leader is removing *itself*, it keeps leading just long
+          enough to replicate and commit the ``CONFIG`` entry on a majority of the *remaining*
+          voters, broadcasts the commit so peers don't wait for an election timeout, and then
+          steps down to FOLLOWER without arming an election timer.
+        """
         leader = self._leader
         if self._role is not Role.LEADER or leader is None:
             ctx.emit(
@@ -1185,7 +1397,21 @@ class RaftCore:
         req: RequestVoteRequest,
         ctx: _StepContext,
     ) -> None:
-        """Handle both §9.6 Pre-Vote checks and real Figure 2 RequestVote RPCs."""
+        """Handle both §9.6 Pre-Vote dry runs and real Figure 2 ``RequestVote`` RPCs.
+
+        Key rules enforced:
+          1. **Pre-Vote (``req.pre_vote=True``)**: NEVER mutates ``current_term``,
+             ``voted_for``, or disk state, and says "no" if we heard from a healthy leader
+             within ``election_timeout_min_ms`` (stopping partitioned nodes from disrupting a
+             healthy cluster).
+          2. **Removed-server guard (§4.2.3)**: ignores real ``RequestVote`` RPCs from servers
+             outside our ``_voters`` list while we have a recent healthy leader, so a removed
+             node that doesn't know it was removed cannot force unnecessary term bumps.
+          3. **At most one vote per term (Figure 2)**: grants a real vote only if we are a
+             voter, haven't already voted for someone else in ``req.term``, AND the candidate's
+             log passes ``_is_log_up_to_date()`` (§5.4.1). Marks ``hard_state`` dirty so our
+             vote is flushed to disk BEFORE sending the ``RequestVoteResponse``.
+        """
         if (
             sender != req.candidate_id
             or req.term < 0
@@ -1338,7 +1564,27 @@ class RaftCore:
         req: AppendEntriesRequest,
         ctx: _StepContext,
     ) -> None:
-        """Handle leader heartbeat / log replication (Figure 2)."""
+        """Handle leader heartbeat and log replication RPCs (Figure 2 + Students' Guide).
+
+        Walkthrough of the 5 steps:
+          1. **Term check**: reject if ``req.term < current_term``; otherwise recognize the
+             sender as leader, step down to FOLLOWER, record ``_last_leader_contact_ms`` (for
+             Pre-Vote / §4.2.3), and reset our election timer.
+          2. **Snapshot overlap**: if a delayed RPC starts earlier than our local
+             ``snapshot_index``, trim off entries we already compacted (or reply success right
+             away if the entire RPC lies inside our snapshot).
+          3. **Log-matching check (Figure 2 #2)**: verify we have an entry at
+             ``prev_log_index`` with term ``prev_log_term``. By induction, if two logs agree
+             on ``(prev_log_index, prev_log_term)``, Raft guarantees they are identical at
+             every earlier index ``1..prev_log_index``. On mismatch, include
+             ``(conflict_term, conflict_index)`` so the leader can fast-backtrack in 1 RTT.
+          4. **Safe merge (Figure 2 #3/#4)**: only truncate if an existing entry has a
+             *different* term than the incoming entry (NEVER truncate past the end of a short
+             out-of-order message, and NEVER truncate at or below ``commit_index``).
+          5. **Commit advance (Figure 2 #5)**: clamp ``commit_index`` to
+             ``min(req.leader_commit, last_new_index)`` so we never commit unverified tail
+             entries from an old leader.
+        """
         if not self._is_valid_append_entries(sender, req):
             return
         if req.term < self._current_term:
@@ -1496,7 +1742,18 @@ class RaftCore:
         resp: AppendEntriesResponse,
         ctx: _StepContext,
     ) -> None:
-        """Handle a follower's reply: advance commit_index on success, or step back on mismatch."""
+        """Process a follower's ``AppendEntries`` reply: advance commit or backtrack fast.
+
+        On ``success=True``:
+          - Exits cautious probe mode (``peer_probing[sender] = False``), unlocking pipelining
+            for future writes, and pops acknowledged entries from ``inflight[sender]``.
+          - Advances ``match_index[sender]`` monotonically (never backwards on late out-of-order
+            replies) and checks whether a quorum now allows ``commit_index`` to advance.
+        On ``success=False`` (log mismatch in our term):
+          - Uses the follower's ``(conflict_term, conflict_index)`` hint (Students' Guide) to
+            jump ``next_index[sender]`` back over an entire conflicting term in one RTT instead
+            of stepping back one entry at a time, switches back to probe mode, and retries.
+        """
         if resp.term < 0 or sender not in self._voters:
             return
         if resp.term > self._current_term:
@@ -1586,7 +1843,27 @@ class RaftCore:
         req: InstallSnapshotRequest,
         ctx: _StepContext,
     ) -> None:
-        """Receive a snapshot from the leader (possibly in chunks) and catch up (Figure 13)."""
+        """Receive a leader snapshot (possibly chunked) and install it safely (Figure 13).
+
+        End-to-end follower install flow:
+          1. **Term & liveness**: reject if ``req.term < current_term``; otherwise recognize
+             the leader and reset our election timer so large transfers never time out.
+          2. **Chunk reassembly (Figure 13 #2-#5)**: feed ``(offset, data)`` into
+             ``_SnapshotReceiver.append_chunk()``, which handles late duplicates idempotently,
+             rejects ahead-of-order gaps (telling the leader to restart from offset 0), and
+             enforces ``max_snapshot_bytes`` OOM protection. While ``not req.done``, reply with
+             ``next_offset=len(buf)`` to drive the leader's stop-and-wait loop.
+          3. **Stale snapshot guard**: once ``done=True``, ignore the snapshot if
+             ``req.last_included_index <= self._commit_index`` so a late RPC can never roll
+             our state machine backwards.
+          4. **Figure 13 #6 vs #7**: call ``_log_state.install_snapshot(snap)``. If our log
+             already matched ``(last_included_index, last_included_term)``, we keep any newer
+             suffix (``kept_tail=True``); otherwise we wipe the entire conflicting log and
+             pass ``truncate_from=1`` to storage so every stale on-disk record is deleted.
+          5. **Strict Disk-Before-Memory ordering**: ``ctx.record_snapshot(...)`` puts
+             ``PersistEffect`` at index 0, strictly *before* ``InstallSnapshotEffect`` (which
+             calls ``state_machine.restore()``) and the final ``InstallSnapshotResponse``.
+        """
         if (
             sender != req.leader_id
             or req.term < 0
@@ -1688,7 +1965,20 @@ class RaftCore:
         resp: InstallSnapshotResponse,
         ctx: _StepContext,
     ) -> None:
-        """Advance chunked snapshot transfer or resume AppendEntries after installation."""
+        """Drive the leader's stop-and-wait snapshot stream or resume ``AppendEntries``.
+
+        Three reply cases (all in our current term):
+          1. **Chunk rejected** (``last_included_index == 0`` and ``next_offset is None``):
+             follower saw an out-of-order gap, restarted, or hit ``max_snapshot_bytes``. Clear
+             ``snapshot_in_flight[sender]`` so the next heartbeat cleanly restarts at byte 0.
+          2. **Non-final chunk ack** (``last_included_index == 0`` and ``next_offset`` set):
+             advance ``snapshot_in_flight[sender]`` ONLY if ``resp.next_offset`` is strictly
+             ahead of our recorded offset for the *same* snapshot (ignoring duplicate acks),
+             and immediately send the next chunk.
+          3. **Snapshot installed** (``last_included_index > 0``): clear ``snapshot_in_flight``,
+             advance ``match_index`` / ``next_index`` past the snapshot, exit probe mode, and
+             resume normal ``AppendEntries`` replication for any log entries after the snapshot.
+        """
         if resp.term < 0 or sender not in self._voters:
             return
         if resp.term > self._current_term:

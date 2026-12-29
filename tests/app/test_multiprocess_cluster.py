@@ -1,4 +1,14 @@
-"""Real multi-process integration tests spawning standalone kv_server.py OS processes."""
+"""Real multi-process integration tests spawning standalone kv_server.py OS processes.
+
+Why test across real OS processes?
+----------------------------------
+In-process asyncio tests share one Python interpreter and event loop. Spawning
+separate `kv_server.py` OS processes exercises the full production deployment
+boundary: real HTTP client APIs, HTTP 421 follower-to-leader redirects, real
+inter-process TCP Raft RPCs, `SIGKILL` (`kill -9`) crash recovery from on-disk
+segmented WAL/snapshots, and dynamic cluster membership (`--join` + peer address
+propagation across independent processes).
+"""
 
 from __future__ import annotations
 
@@ -17,7 +27,11 @@ _SERVER_SCRIPT = Path(__file__).resolve().parents[2] / "examples" / "kv_server.p
 
 
 def _free_ports(count: int) -> list[int]:
-    """Reserve ``count`` distinct ephemeral localhost ports at once."""
+    """Reserve ``count`` distinct ephemeral localhost ports at once.
+
+    All sockets are kept open until every port is allocated so the OS cannot
+    hand back the same port twice before we release them for the child servers.
+    """
     sockets: list[socket.socket] = []
     try:
         ports: list[int] = []
@@ -41,6 +55,7 @@ def _spawn_server(
     raft_addr: str | None = None,
     client_addr: str | None = None,
 ) -> subprocess.Popen[bytes]:
+    """Launch a standalone `examples/kv_server.py` OS process for one cluster node."""
     cmd = [
         sys.executable,
         str(_SERVER_SCRIPT),
@@ -63,6 +78,7 @@ def _spawn_server(
 
 
 def _stop_proc(proc: subprocess.Popen[bytes]) -> None:
+    """Gracefully terminate a child server process, falling back to SIGKILL on timeout."""
     if proc.poll() is not None:
         return
     proc.terminate()
@@ -80,6 +96,7 @@ async def _wait_for_leader(
     require_all_up: bool = False,
     timeout: float = 8.0,
 ) -> str:
+    """Poll HTTP `/status` across processes until a leader is elected (optionally agreed by all)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         statuses = await client.cluster_status()
@@ -101,7 +118,20 @@ async def _wait_for_leader(
 
 
 async def test_multiprocess_cluster_failover_restart_and_dynamic_join(tmp_path: Path) -> None:
-    """Spawn 3 real OS processes, test KV + redirect + kill -9 failover + restart + join n4."""
+    """Spawn 3 real OS processes, test KV + redirect + kill -9 failover + restart + join n4.
+
+    End-to-end verification across separate OS processes:
+    1. Start 3 processes (`n1`, `n2`, `n3`) sharing a generated `cluster.json`.
+    2. Confirm direct PUT to a follower returns HTTP 421 with `leader_client_addr`.
+    3. Run `put`/`get`/`cas`/`snapshot` via `RemoteShell` (transparent redirects).
+    4. Hard-kill (`SIGKILL`) the leader process and confirm the remaining 2 elect
+       a new leader and preserve committed data.
+    5. Restart the killed process from its persisted `data_dir` and verify it
+       catches up on writes committed while it was dead.
+    6. Start a 4th process (`n4 --join`), dynamically `add-node n4`, verify it
+       catches up, confirm other followers learned `n4`'s address via peer
+       propagation, and finally `remove-node n4`.
+    """
     p = _free_ports(8)
     ports = {
         "n1": (p[0], p[1]),

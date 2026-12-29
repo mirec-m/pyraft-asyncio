@@ -1,10 +1,17 @@
-"""Crash-safe disk storage using a write-ahead log (WAL) and snapshots.
+"""Crash-safe disk storage using a single-file Write-Ahead Log (WAL) and snapshots.
+
+What is a WAL, and why append instead of rewriting in place?
+  Every time Raft changes its ``HardState`` (term/vote) or appends log entries, those changes
+  must survive a sudden power cut. Rewriting an existing file in place is dangerous — a crash
+  mid-write leaves half-old, half-new garbage. Instead, ``FileWalStorage`` appends each batch
+  of changes as a new checksummed record at the end of ``raft.wal`` and calls ``os.fsync()``
+  before returning. Previously committed bytes are never touched during normal operation.
 
 What lives in the node's data folder:
-  - ``raft.wal``: a log file where every new save is appended to the end. Each record stores
-    one batch of changes (updated term/vote, optional log rollback point, and new log entries).
+  - ``raft.wal``: append-only log file holding CRC32-framed mutation records (updated
+    ``HardState``, optional ``truncate_from`` rollback index, and newly appended log entries).
   - ``snapshot.dat``: a single file holding a full copy of the app's state and cluster voter
-    list at a specific log index, so older entries in ``raft.wal`` can be thrown away.
+    list at ``last_included_index``, so older entries in ``raft.wal`` can be compacted away.
 
 How each record (and ``snapshot.dat``) is laid out on disk:
 
@@ -14,21 +21,24 @@ How each record (and ``snapshot.dat``) is laid out on disk:
     +--------------------+--------------------+---------------------------+
 
 How this protects against crashes and disk errors:
-  1. **Half-written record at the end vs. real corruption**:
-     If the machine loses power halfway through appending a new record to the end of
-     ``raft.wal``, the last record on disk will be incomplete (cut off mid-write). On startup,
-     ``load()`` simply trims that incomplete tail back to the last complete record.
-     By contrast, if a *complete* record fails its CRC32 checksum, its bytes were corrupted on
-     disk — ``load()`` raises ``WalCorruptionError`` instead of silently starting with bad data.
-  2. **Safe two-step log cleanup (compaction)**:
-     When saving a snapshot, we write ``snapshot.tmp``, flush it to disk, and atomically rename
-     it to ``snapshot.dat`` *before* we shrink ``raft.wal``. If power fails between step 1 and
-     step 2, ``snapshot.dat`` already has the newer state, and ``load()`` ignores any older
-     duplicates (and discards any Figure 13 #7 conflicting suffix).
-  3. **Background thread for disk writes**:
-     Disk writes can pause for several milliseconds (especially with ``fsync``). All file I/O
-     runs on a single dedicated background thread so ``asyncio`` stays responsive while writes
-     still finish in the exact order they were requested.
+  1. **Half-written (torn) tail vs. real corruption**:
+     If power fails halfway through appending a record to the end of ``raft.wal``, the last
+     frame on disk is cut off mid-write. Because ``persist()`` had not returned yet, Raft never
+     promised that record to any peer, so ``load()`` simply trims the incomplete tail back to
+     the last complete frame. By contrast, if a *complete* record fails its CRC32 checksum, its
+     bytes were corrupted on disk — ``load()`` raises ``WalCorruptionError``.
+  2. **Safe two-step log compaction (order is mandatory!)**:
+     When saving a snapshot, we MUST write ``snapshot.tmp``, ``fsync`` it, and atomically
+     rename (``os.replace``) it to ``snapshot.dat`` *before* shrinking ``raft.wal``:
+       - If we shrunk ``raft.wal`` first and crashed before saving ``snapshot.dat``, the
+         compacted log entries would be permanently lost!
+       - Writing ``snapshot.dat`` first makes a crash between Step 1 and Step 2 completely
+         safe: on restart, ``snapshot.dat`` already holds the newer state, and ``load()``
+         ignores older duplicate entries in ``raft.wal`` (via ``reconcile_snapshot_entries``).
+  3. **Dedicated single-thread executor for disk I/O**:
+     Disk writes with ``fsync`` can block for several milliseconds. All file I/O runs on a
+     single background thread (inherited from ``BaseAsyncWalStorage``) so ``asyncio`` stays
+     responsive while writes still hit disk in strict FIFO order.
 """
 
 from __future__ import annotations
@@ -251,9 +261,12 @@ class FileWalStorage(BaseAsyncWalStorage):
             next_entries.extend(entries)
 
         if snapshot is not None:
-            # Safe two-step compaction (the order matters!):
-            # Step 1: Save and swap in snapshot.dat FIRST. If we crash before Step 2, the new
-            # snapshot is already safely on disk and _load_sync() will skip old WAL duplicates.
+            # Safe two-step compaction (the order is strictly mandatory!):
+            # Step 1: Write snapshot.tmp -> fsync -> atomic os.replace -> snapshot.dat FIRST.
+            # Why first? If power fails between Step 1 and Step 2, snapshot.dat is already
+            # durable on disk and _load_sync() + reconcile_snapshot_entries() will safely
+            # discard the old duplicate entries still sitting in raft.wal. Doing Step 2 first
+            # would risk losing entries permanently if we crashed before Step 1 completed.
             atomic_write_file(
                 self._dir,
                 self._snap_tmp_path,
@@ -261,8 +274,9 @@ class FileWalStorage(BaseAsyncWalStorage):
                 encode_snapshot(snapshot),
                 fsync=self._fsync,
             )
-            # Step 2: Close the open log file, swap in a freshly shrunk raft.wal containing
-            # only the current term/vote plus entries *after* the snapshot, then reopen it.
+            # Step 2: Close the active WAL handle and atomically swap in a freshly compacted
+            # raft.wal containing ONLY the current HardState plus log entries strictly *after*
+            # snapshot.last_included_index, then reopen it in append mode.
             if self._file is not None:
                 self._file.close()
                 self._file = None
@@ -281,6 +295,8 @@ class FileWalStorage(BaseAsyncWalStorage):
             self._loaded = True
             return
 
+        # Normal (non-compacting) write path: append one CRC32-framed record to raft.wal and
+        # fsync it before updating in-memory caches and returning to RaftNode.
         if self._file is None:
             created = not self._wal_path.exists()
             self._file = self._wal_path.open("ab")

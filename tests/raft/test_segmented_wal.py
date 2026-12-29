@@ -1,4 +1,24 @@
-"""Durability, rolling, compaction, truncation, and crash-recovery tests for SegmentedWalStorage."""
+"""Durability, rolling, compaction, truncation, and crash-recovery tests for SegmentedWalStorage.
+
+Unlike `FileWalStorage` (which rewrites one monolithic `raft.wal` file on every
+snapshot), `SegmentedWalStorage` splits the write-ahead log into fixed-size
+segment files (`wal-00000001.seg`, `wal-00000002.seg`, ...). When a snapshot
+advances past all entries in older segments, those segments are simply unlinked
+in O(1) time -- avoiding write amplification on large clusters.
+
+Splitting the WAL across files introduces subtle crash-recovery hazards that
+this suite specifically verifies:
+- Preserving `HardState` (`current_term`, `voted_for`) when the original segment
+  holding it is deleted during compaction.
+- Contiguous-prefix deletion so a newer segment holding a `truncate_from` record
+  is never unlinked while an older segment containing those truncated entries
+  still exists on disk.
+- Allowing torn EOF tails only on the active (newest) segment while flagging any
+  truncation or CRC error in an immutable sealed segment as corruption.
+- Recovering cleanly from a crash between Step 1 (writing `snapshot.dat`) and
+  Step 2 (deleting obsolete WAL segments), for both matching and conflicting
+  log suffixes (Raft Figure 13 #7).
+"""
 
 from __future__ import annotations
 
@@ -25,17 +45,24 @@ from raft.storage.wal import _encode_snapshot
 
 
 def _cmd(index: int, term: int, payload: bytes) -> LogEntry:
+    """Create a client COMMAND log entry for segmented WAL tests."""
     return LogEntry(index=index, term=term, kind=EntryKind.COMMAND, command=payload)
 
 
 async def test_segmented_wal_validation_and_closed_errors(tmp_path: Path) -> None:
+    """Verify invalid segment sizes fail fast and closed WAL instances reject further I/O.
+
+    Why this matters:
+    A non-positive `max_segment_bytes` would cause endless rollover, and
+    silently ignoring calls after `close()` could drop Raft durability writes.
+    """
     with pytest.raises(ValueError, match="max_segment_bytes"):
         SegmentedWalStorage(tmp_path, max_segment_bytes=0)
 
     wal = SegmentedWalStorage(tmp_path, max_segment_bytes=256, fsync=False)
     await wal.load()
     await wal.close()
-    await wal.close()  # Idempotent close.
+    await wal.close()  # Idempotent close must be safe in finally blocks.
     with pytest.raises(RuntimeError, match="closed"):
         await wal.load()
     with pytest.raises(RuntimeError, match="closed"):
@@ -45,10 +72,19 @@ async def test_segmented_wal_validation_and_closed_errors(tmp_path: Path) -> Non
 async def test_segmented_wal_rolls_segments_and_preserves_hard_state_after_compaction(
     tmp_path: Path,
 ) -> None:
-    """HardState written in segment 1 must survive after segments 1..k are unlinked."""
+    """HardState written in segment 1 must survive after segments 1..k are unlinked.
+
+    Why this matters:
+    `current_term` and `voted_for` only change on elections, while log entries
+    keep rolling into new segments. If compaction unlinked segment 1 (where the
+    last HardState record lived) without first writing a fresh HardState seed
+    into the surviving active segment, rebooting would forget `voted_for` and
+    risk double-voting in term 7!
+    """
     wal = SegmentedWalStorage(tmp_path, max_segment_bytes=256, fsync=True)
     try:
         assert await wal.load() == PersistedState(HardState(0, None), ())
+        # Write HardState once in segment 1 along with entry 1.
         await wal.persist(
             hard_state=HardState(current_term=7, voted_for="n2"),
             entries=(_cmd(1, 7, b"a" * 80),),
@@ -72,7 +108,8 @@ async def test_segmented_wal_rolls_segments_and_preserves_hard_state_after_compa
         segs_after_mid = wal.segment_files()
         assert len(segs_after_mid) < len(segs_before)
 
-        # Compact all the way to the tip (index 15) -> rolls fresh segment and unlinks all old ones.
+        # Compact all the way to the tip (index 15) -> rolls fresh segment seeded with
+        # HardState and unlinks every older segment.
         snap_tip = Snapshot(
             last_included_index=15,
             last_included_term=7,
@@ -99,7 +136,16 @@ async def test_segmented_wal_rolls_segments_and_preserves_hard_state_after_compa
 async def test_segmented_wal_contiguous_prefix_deletion_protects_cross_segment_truncation(
     tmp_path: Path,
 ) -> None:
-    """Never delete a later segment containing truncate_from while an older segment stays."""
+    """Never delete a later segment containing truncate_from while an older segment stays.
+
+    Why this matters:
+    Suppose Segment 1 holds entries 1..5 (term 1) and Segment 2 holds a conflict
+    truncation `truncate_from=3` plus new entry 3 (term 2). If a snapshot at
+    index 3 naively deleted Segment 2 (because its max index 3 <= 3) while
+    keeping Segment 1 (whose max index 5 > 3), reboot replay would lose the
+    truncation record and resurrect stale entries 4 and 5 from Segment 1!
+    Enforcing strict contiguous-prefix deletion prevents this resurrection bug.
+    """
     wal = SegmentedWalStorage(tmp_path, max_segment_bytes=200, fsync=False)
     try:
         await wal.load()
@@ -131,7 +177,8 @@ async def test_segmented_wal_contiguous_prefix_deletion_protects_cross_segment_t
         assert loaded.snapshot == snap3
         assert loaded.entries == ()
 
-        # Now append 4, 5 in term 2 and snapshot at 5 -> all older segments become deletable.
+        # Now append 4, 5 in term 2 and snapshot at 5 -> all older segments (max_index <= 5)
+        # become a deletable contiguous prefix, leaving only 1 fresh active segment.
         await wal2.persist(entries=(_cmd(4, 2, b"c" * 30), _cmd(5, 2, b"d" * 30)))
         snap5 = Snapshot(last_included_index=5, last_included_term=2, data=b"s5")
         await wal2.persist(snapshot=snap5)
@@ -141,7 +188,14 @@ async def test_segmented_wal_contiguous_prefix_deletion_protects_cross_segment_t
 
 
 async def test_segmented_wal_active_torn_tail_vs_sealed_corruption(tmp_path: Path) -> None:
-    """Active segment trims torn EOF tail; sealed truncation or CRC bit-flip raises."""
+    """Active segment trims torn EOF tail; sealed truncation or CRC bit-flip raises.
+
+    Why this matters:
+    Only the active (newest) segment is ever being appended to, so an incomplete
+    frame at its EOF is an expected power-loss artifact and safe to trim. An
+    older sealed segment was already fsynced and closed -- any trailing garbage
+    or bit-flip there indicates real disk corruption and must fail loudly.
+    """
     wal = SegmentedWalStorage(tmp_path, max_segment_bytes=180, fsync=False)
     await wal.load()
     await wal.persist(hard_state=HardState(2, "n1"), entries=(_cmd(1, 2, b"x" * 100),))
@@ -150,7 +204,7 @@ async def test_segmented_wal_active_torn_tail_vs_sealed_corruption(tmp_path: Pat
     assert len(segs) == 2
     await wal.close()
 
-    # 1. Torn header + torn payload on the ACTIVE (last) segment recover cleanly.
+    # 1. Torn header (2 bytes) + torn payload on the ACTIVE (last) segment recover cleanly.
     active_seg = segs[-1]
     clean_active = active_seg.read_bytes()
     active_seg.write_bytes(clean_active + b"\x00\x01")
@@ -166,7 +220,7 @@ async def test_segmented_wal_active_torn_tail_vs_sealed_corruption(tmp_path: Pat
     await w_rec2.close()
     assert [e.index for e in loaded2.entries] == [1, 2]
 
-    # 2. Bit-flip CRC corruption in active segment raises WalCorruptionError.
+    # 2. Bit-flip CRC corruption inside a complete frame raises WalCorruptionError.
     bad_active = bytearray(clean_active)
     bad_active[-2] ^= 0xFF
     active_seg.write_bytes(bytes(bad_active))
@@ -178,7 +232,7 @@ async def test_segmented_wal_active_torn_tail_vs_sealed_corruption(tmp_path: Pat
         await w_crc.close()
     active_seg.write_bytes(clean_active)
 
-    # 3. Truncation in a SEALED (older) segment raises WalCorruptionError (never silently trimmed).
+    # 3. Truncation/extra bytes in a SEALED (older) segment raises WalCorruptionError.
     sealed_seg = segs[0]
     sealed_seg.write_bytes(sealed_seg.read_bytes() + b"\x00\x01")
     w_sealed = SegmentedWalStorage(tmp_path, max_segment_bytes=180, fsync=False)
@@ -190,7 +244,22 @@ async def test_segmented_wal_active_torn_tail_vs_sealed_corruption(tmp_path: Pat
 
 
 async def test_segmented_wal_mid_compaction_crash_recovery(tmp_path: Path) -> None:
-    """Mid-compaction crash recovery keeps matching suffixes and discards conflicting suffixes."""
+    """Mid-compaction crash recovery keeps matching suffixes and discards conflicting suffixes.
+
+    Why this matters:
+    Persisting a snapshot is a two-step disk operation:
+      Step 1: atomically replace `snapshot.dat`.
+      Step 2: compact/delete obsolete WAL segments.
+    If power fails right between Step 1 and Step 2, reboot sees the new
+    `snapshot.dat` alongside the uncompacted WAL segments:
+    - Matching suffix (local compaction): the WAL entry at `snapshot.last_included_index`
+      matches `snapshot.last_included_term`, so entries AFTER the snapshot are still
+      valid and must be kept.
+    - Conflicting suffix (`InstallSnapshot` from a new leader, Raft Figure 13 #7):
+      the WAL entry at `snapshot.last_included_index` has an older term, so the
+      entire conflicting suffix must be discarded and `current_term` raised to at
+      least `snapshot.last_included_term`.
+    """
     # Case 1: Matching suffix (entry 2 has term 3 == snapshot term 3) -> entry 3 is preserved.
     match_dir = tmp_path / "matching"
     wal = SegmentedWalStorage(match_dir, max_segment_bytes=200, fsync=False)
@@ -201,6 +270,7 @@ async def test_segmented_wal_mid_compaction_crash_recovery(tmp_path: Path) -> No
     )
     await wal.close()
 
+    # Simulate crash right after Step 1: write snapshot.dat manually without compacting WAL.
     snap = Snapshot(last_included_index=2, last_included_term=3, data=b"snap-2")
     (match_dir / "snapshot.dat").write_bytes(_encode_snapshot(snap))
 
@@ -214,7 +284,8 @@ async def test_segmented_wal_mid_compaction_crash_recovery(tmp_path: Path) -> No
         await wal2.close()
 
     # Case 2: Conflicting suffix (Figure 13 #7 crash: entry 2 had term 1 != snapshot term 3)
-    # -> conflicting entry 3 MUST be discarded so last_log_term never regresses.
+    # -> conflicting entry 3 MUST be discarded so last_log_term never regresses, and term
+    # advances to 3 with voted_for cleared.
     conflict_dir = tmp_path / "conflict"
     wal_c = SegmentedWalStorage(conflict_dir, max_segment_bytes=200, fsync=False)
     await wal_c.load()
@@ -239,7 +310,15 @@ async def test_segmented_wal_mid_compaction_crash_recovery(tmp_path: Path) -> No
 async def test_segmented_wal_preserves_hard_state_after_torn_roll_and_compaction(
     tmp_path: Path,
 ) -> None:
-    """If a crash truncates a fresh active segment to 0 bytes, compaction still keeps HardState."""
+    """If a crash truncates a fresh active segment to 0 bytes, compaction still keeps HardState.
+
+    Why this matters:
+    Suppose a node rolls over to `wal-00000002.seg` and crashes while writing
+    its very first header. On reboot, `load()` trims `wal-00000002.seg` back to
+    0 bytes -- meaning `wal-00000002.seg` contains NO HardState record yet. If
+    the next `persist(snapshot=...)` unlinked `wal-00000001.seg` assuming the
+    active segment already held HardState, `HardState(5, "n1")` would be lost.
+    """
     wal = SegmentedWalStorage(tmp_path, max_segment_bytes=256, fsync=False)
     await wal.load()
     await wal.persist(
@@ -262,6 +341,7 @@ async def test_segmented_wal_preserves_hard_state_after_torn_roll_and_compaction
     finally:
         await wal2.close()
 
+    # Final reopen confirms HardState survived the unlink of segment 1.
     wal3 = SegmentedWalStorage(tmp_path, max_segment_bytes=256, fsync=False)
     try:
         reloaded = await wal3.load()
@@ -273,7 +353,14 @@ async def test_segmented_wal_preserves_hard_state_after_torn_roll_and_compaction
 
 
 async def test_segmented_wal_e2e_raft_kv_cluster_compaction_and_restart(tmp_path: Path) -> None:
-    """3-node live Raft + KV cluster backed by SegmentedWalStorage handles compaction & restart."""
+    """3-node live Raft + KV cluster backed by SegmentedWalStorage handles compaction & restart.
+
+    Why this matters:
+    Verifies the full vertical stack -- `KVClient` -> `KVNode` -> `RaftNode` ->
+    `SegmentedWalStorage` + `AsyncioTcpTransport` -- including automatic log
+    compaction (`snapshot_threshold_entries`), manual `compact_log()`, unlinking
+    of sealed segments on disk, and clean leader restart from its segment dir.
+    """
     node_ids: tuple[NodeId, ...] = ("n1", "n2", "n3")
     cfg = RaftConfig(
         heartbeat_interval_ms=30,
@@ -293,6 +380,7 @@ async def test_segmented_wal_e2e_raft_kv_cluster_compaction_and_restart(tmp_path
     for t in transports.values():
         await t.start()
     try:
+        # Wire up the full TCP peer mesh on ephemeral loopback ports.
         for nid, t in transports.items():
             for peer_id, peer_t in transports.items():
                 if peer_id != nid:
@@ -305,6 +393,7 @@ async def test_segmented_wal_e2e_raft_kv_cluster_compaction_and_restart(tmp_path
             raft_nodes[nid] = rn
             kv_nodes[nid] = KVNode(nid, rn, sms[nid])
 
+        # Write 25 padded KV entries to roll many 512-byte segments and trigger auto-snapshots.
         client = KVClient(kv_nodes, max_retries=25, retry_delay=0.05, request_timeout=2.0)
         for i in range(25):
             await client.put(f"k-{i}", f"val-{i}-".encode() + b"z" * 60)
@@ -320,7 +409,7 @@ async def test_segmented_wal_e2e_raft_kv_cluster_compaction_and_restart(tmp_path
             await asyncio.sleep(0.01)
         assert leader_id is not None
         assert raft_nodes[leader_id].status().snapshot_index >= 20
-        # Auto-compaction must have unlinked obsolete sealed segments (wal-00000001..20 gone).
+        # Auto-compaction must have unlinked obsolete sealed segments (wal-00000001..15 gone).
         segs_after_auto = storages[leader_id].segment_files()
         assert segs_after_auto[0].name > "wal-00000015.seg"
         assert len(segs_after_auto) <= 8
@@ -358,6 +447,7 @@ async def test_segmented_wal_e2e_raft_kv_cluster_compaction_and_restart(tmp_path
         raft_nodes[leader_id] = rn_new
         kv_nodes[leader_id] = KVNode(leader_id, rn_new, sm_new)
 
+        # Verify both snapshot-restored old key (k-0) and recent key (k-24) are intact.
         client2 = KVClient(kv_nodes, max_retries=30, retry_delay=0.05, request_timeout=2.0)
         v24 = await client2.get("k-24")
         assert v24 is not None and v24.value.startswith(b"val-24-")

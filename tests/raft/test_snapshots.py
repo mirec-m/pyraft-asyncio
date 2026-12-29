@@ -1,4 +1,12 @@
-"""Phase 4A tests: Log Compaction & Snapshotting (Raft §7 / Figure 13)."""
+"""Phase 4A tests: Log Compaction & Snapshotting (Raft §7 / Figure 13).
+
+Tests bounded-log snapshotting across every layer of the stack:
+1. `KVStateMachine` snapshot serialization (data, version counters, and deduplication sessions).
+2. `FileWalStorage` atomic disk compaction, mid-compaction crash recovery, and CRC32 checks.
+3. `InstallSnapshot` RPC binary encoding/decoding.
+4. `RaftCore` local compaction, lagging-follower catch-up, and all Figure 13 edge cases.
+5. Full asyncio TCP + WAL auto-compaction and on-disk conflicting-suffix truncation.
+"""
 
 from __future__ import annotations
 
@@ -48,6 +56,7 @@ from tests.harness.des import SimulatedCluster
 
 
 def _cmd(index: int, term: int, payload: bytes) -> LogEntry:
+    """Create a COMMAND LogEntry for snapshot and WAL compaction tests."""
     return LogEntry(index=index, term=term, kind=EntryKind.COMMAND, command=payload)
 
 
@@ -55,6 +64,12 @@ def _cmd(index: int, term: int, payload: bytes) -> LogEntry:
 
 
 def test_kv_state_machine_snapshot_preserves_store_versions_and_sessions() -> None:
+    """Ensure KV snapshots preserve key values, monotonic version numbers, and client sessions.
+
+    Why it matters: If a snapshot omitted client deduplication sessions, a retried CAS after a
+    snapshot restore would execute twice and corrupt the key. If `next_version` reset to 1,
+    optimistic compare-and-swap (CAS) version guards would break.
+    """
     sm1 = KVStateMachine()
     sm1.apply(1, encode_command(PutCommand("a", b"v1", "c1", 1)))
     cas_cmd = encode_command(CasCommand("a", 1, b"v2", "c2", 1))
@@ -69,12 +84,12 @@ def test_kv_state_machine_snapshot_preserves_store_versions_and_sessions() -> No
     assert sm2.last_applied == 3
     assert sm2.get_local("a") == VersionedValue(b"v3", 3)
 
-    # Retried CAS from c2 MUST return cached swapped=True (version=2) without overwriting v3!
+    # Retried CAS from c2 MUST return cached swapped=True (version=2) without overwriting v3.
     r_cas_dup = decode_result(sm2.apply(4, cas_cmd))
     assert r_cas_dup == CasResult(swapped=True, current=VersionedValue(b"v2", 2))
     assert sm2.get_local("a") == VersionedValue(b"v3", 3)
 
-    # Next version continues monotonically from 4 (never resets to 1!)
+    # Next version continues monotonically from 4 (never resets to 1).
     r_next = decode_result(sm2.apply(5, encode_command(PutCommand("b", b"x", "c1", 3))))
     assert r_next.version == 4  # type: ignore[union-attr]
 
@@ -93,6 +108,11 @@ def test_kv_state_machine_snapshot_preserves_store_versions_and_sessions() -> No
     ],
 )
 def test_kv_state_machine_restore_rejects_corrupt(bad_snap: bytes) -> None:
+    """Reject malformed JSON, wrong types, and invalid base64 in snapshot payloads.
+
+    Why it matters: Corrupted snapshot data must raise `CodecError` immediately instead of silently
+    loading partial or inconsistent state into the key-value store.
+    """
     sm = KVStateMachine()
     with pytest.raises(CodecError):
         sm.restore(1, bad_snap)
@@ -109,6 +129,11 @@ def test_kv_state_machine_restore_rejects_corrupt(bad_snap: bytes) -> None:
     )
 )
 def test_hypothesis_kv_snapshot_round_trip(pairs: list[tuple[str, bytes]]) -> None:
+    """Property-test that arbitrary key/value write histories round-trip losslessly via snapshots.
+
+    Why it matters: Catches encoding edge cases (empty values, arbitrary binary bytes, repeated
+    overwrites) that hand-picked examples might miss.
+    """
     sm1 = KVStateMachine()
     for i, (k, v) in enumerate(pairs, start=1):
         sm1.apply(i, encode_command(PutCommand(k, v, "c1", i)))
@@ -125,6 +150,11 @@ def test_hypothesis_kv_snapshot_round_trip(pairs: list[tuple[str, bytes]]) -> No
 
 
 async def test_wal_snapshot_compacts_disk_and_survives_reopen(tmp_path: Path) -> None:
+    """Verify persisting a snapshot shrinks `raft.wal` on disk and preserves tail entries on reload.
+
+    Why it matters: Without actually rewriting/truncating the WAL, disk usage would grow forever
+    even if in-memory logs were compacted. Entries past the snapshot (16..20) must remain intact.
+    """
     wal = FileWalStorage(tmp_path, fsync=True)
     await wal.load()
     for i in range(1, 21):
@@ -139,7 +169,7 @@ async def test_wal_snapshot_compacts_disk_and_survives_reopen(tmp_path: Path) ->
     wal_size_after = (tmp_path / "raft.wal").stat().st_size
     await wal.close()
 
-    # Compaction actually shrank raft.wal on disk and created snapshot.dat!
+    # Compaction actually shrank raft.wal on disk and created snapshot.dat.
     assert (tmp_path / "snapshot.dat").exists()
     assert wal_size_after < wal_size_before
 
@@ -152,7 +182,15 @@ async def test_wal_snapshot_compacts_disk_and_survives_reopen(tmp_path: Path) ->
 
 
 async def test_wal_crash_between_snapshot_replace_and_wal_rewrite(tmp_path: Path) -> None:
-    # Write 10 uncompacted WAL entries
+    """Recover cleanly from a crash after writing `snapshot.dat` but before rewriting `raft.wal`.
+
+    Scenario: Write entries 1..10, compact at index 6, then put the old uncompacted WAL back on
+    disk alongside the new `snapshot.dat` to simulate a sudden power cut between the two steps.
+
+    Why it matters: On restart, `FileWalStorage` must ignore WAL entries already covered by the
+    snapshot (1..6) and return only the uncompacted suffix (7..10) so recovery is crash-atomic.
+    """
+    # Write 10 uncompacted WAL entries.
     wal = FileWalStorage(tmp_path, fsync=True)
     await wal.load()
     for i in range(1, 11):
@@ -174,6 +212,11 @@ async def test_wal_crash_between_snapshot_replace_and_wal_rewrite(tmp_path: Path
 
 
 async def test_wal_corrupt_snapshot_raises(tmp_path: Path) -> None:
+    """Detect silent bit-rot in `snapshot.dat` via CRC32 verification on load.
+
+    Why it matters: Flipping a single byte in a stored snapshot must raise `WalCorruptionError`
+    rather than quietly restoring corrupted application state.
+    """
     wal = FileWalStorage(tmp_path, fsync=True)
     await wal.load()
     await wal.persist(snapshot=Snapshot(1, 1, b"abc"))
@@ -196,6 +239,11 @@ async def test_wal_corrupt_snapshot_raises(tmp_path: Path) -> None:
 
 
 def test_rpc_codec_install_snapshot_round_trip() -> None:
+    """Verify binary wire serialization/deserialization for InstallSnapshot requests and replies.
+
+    Why it matters: Snapshot chunks carry arbitrary binary bytes, offsets, and `done` flags that
+    must round-trip without corruption over TCP.
+    """
     req = InstallSnapshotRequest(
         term=3,
         leader_id="n1",
@@ -214,6 +262,12 @@ def test_rpc_codec_install_snapshot_round_trip() -> None:
 
 
 def test_local_snapshot_compaction_validation_and_tail() -> None:
+    """Verify local snapshot bounds checks, log-tail retention, and stale-snapshot no-op handling.
+
+    Why it matters: Snapshotting beyond `last_applied` would freeze uncommitted or unapplied state,
+    dropping entries after `last_included_index` would lose committed tail commands, and stale
+    snapshot requests must never roll `snapshot_index` backward.
+    """
     with pytest.raises(ValueError, match="snapshot_threshold_entries"):
         RaftConfig(snapshot_threshold_entries=0)
 
@@ -229,13 +283,13 @@ def test_local_snapshot_compaction_validation_and_tail() -> None:
     last_idx = node.last_applied
     assert last_idx == 6  # index 1 NOOP + 5 commands
 
-    # Reject snapshotting beyond last_applied
+    # Reject snapshotting beyond last_applied.
     with pytest.raises(ValueError, match="beyond last_applied"):
         node.step(
             TakeSnapshotEvent(now_ms=cluster.now_ms, last_included_index=last_idx + 1, data=b"x")
         )
 
-    # Compact at index 4 (keeping tail 5, 6)
+    # Compact at index 4: in-memory log keeps sentinel at 4 plus tail [5, 6]; WAL keeps [5, 6].
     cluster.take_snapshot("n1", last_included_index=4, data=b"snap-4")
     cluster.run_for_ms(50)
     assert node.snapshot_index == 4
@@ -243,7 +297,7 @@ def test_local_snapshot_compaction_validation_and_tail() -> None:
     assert [e.index for e in node.log] == [4, 5, 6]
     assert [e.index for e in cluster.storage("n1").entries] == [5, 6]
 
-    # Stale snapshot <= snapshot_index is a clean no-op
+    # Stale snapshot <= snapshot_index is a clean no-op.
     assert (
         node.step(TakeSnapshotEvent(now_ms=cluster.now_ms, last_included_index=3, data=b"old"))
         == []
@@ -251,6 +305,15 @@ def test_local_snapshot_compaction_validation_and_tail() -> None:
 
 
 def test_lagged_follower_catches_up_via_install_snapshot_and_tail() -> None:
+    """Bring an isolated follower up to date after the leader has compacted away the missed entries.
+
+    Scenario: Isolate one follower, commit 10 entries, compact the leader at index 8 (discarding
+    entries 1..8), commit 4 more entries, then heal the follower.
+
+    Why it matters: Once entries 1..8 are gone from the leader's log, normal `AppendEntries` can
+    never repair the follower. The leader must send `InstallSnapshotRequest` for indices 1..8 and
+    follow up with `AppendEntries` for the post-snapshot tail.
+    """
     nodes = ("n1", "n2", "n3")
     cluster = SimulatedCluster(nodes, seed=55)
     cluster.start_all()
@@ -260,24 +323,24 @@ def test_lagged_follower_catches_up_via_install_snapshot_and_tail() -> None:
     assert leader is not None
     lagged = next(n for n in nodes if n != leader)
 
-    # Isolate lagged follower while leader + other peer commit 10 commands
+    # Isolate lagged follower while leader + other peer commit 10 commands.
     cluster.isolate(lagged)
     for i in range(10):
         pid = cluster.submit(leader, f"pre-{i}".encode())
         assert cluster.run_until(lambda pid=pid: pid in cluster.committed_proposals, max_ms=2_000)  # type: ignore[misc]
 
-    # Compact leader at index 8 (dropping indices 1..8 from leader's log)
+    # Compact leader at index 8 (dropping indices 1..8 from leader's log).
     snap_idx = 8
     cluster.take_snapshot(leader, last_included_index=snap_idx, data=b"kv-state-at-8")
     cluster.run_for_ms(50)
     assert cluster.node(leader).snapshot_index == snap_idx
 
-    # Commit 4 more commands AFTER the snapshot
+    # Commit 4 more commands AFTER the snapshot so catch-up requires snapshot + tail AppendEntries.
     for i in range(4):
         pid = cluster.submit(leader, f"post-{i}".encode())
         assert cluster.run_until(lambda pid=pid: pid in cluster.committed_proposals, max_ms=2_000)  # type: ignore[misc]
 
-    # Heal lagged follower -> MUST receive InstallSnapshotRequest, then tail AppendEntries!
+    # Heal lagged follower -> MUST receive InstallSnapshotRequest, then tail AppendEntries.
     cluster.heal_all()
     assert cluster.run_until(
         lambda: (
@@ -298,7 +361,15 @@ def test_lagged_follower_catches_up_via_install_snapshot_and_tail() -> None:
 
 
 def test_compacted_node_restarts_and_wins_election() -> None:
-    # n1 & n2 compacted up to index 20 (term 3) with empty tail; n3 has stale uncompacted log to 5
+    """Verify §5.4.1 log checks use `snapshot_index`/`snapshot_term` when the log tail is empty.
+
+    Scenario: `n1` and `n2` reboot with a snapshot at `(index=20, term=3)` and zero tail entries,
+    while `n3` has uncompacted entries 1..5 (term 3).
+
+    Why it matters: If election up-to-dateness only checked the in-memory tail length instead of
+    `last_log_index` (20), stale `n3` could win election and wipe out entries 6..20!
+    """
+    # n1 & n2 compacted up to index 20 (term 3) with empty tail; n3 has stale uncompacted log to 5.
     snap = Snapshot(last_included_index=20, last_included_term=3, data=b"state-20")
     initial = {
         "n1": PersistedState(HardState(current_term=3), (), snapshot=snap),
@@ -315,7 +386,7 @@ def test_compacted_node_restarts_and_wins_election() -> None:
     leader = cluster.single_leader()
     assert leader in ("n1", "n2")  # n3 cannot win (§5.4.1)
 
-    # n3 catches up via InstallSnapshot + leader's new NOOP at index 21
+    # n3 catches up via InstallSnapshot + leader's new NOOP at index 21.
     assert cluster.run_until(
         lambda: cluster.node("n3").snapshot_index == 20 and cluster.node("n3").commit_index >= 21,
         max_ms=3_000,
@@ -323,7 +394,21 @@ def test_compacted_node_restarts_and_wins_election() -> None:
 
 
 def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> None:
-    # 1. Multi-chunk InstallSnapshot reassembly + Figure 13 #6 (retain matching suffix)
+    """Unit-test all Figure 13 InstallSnapshot edge cases and snapshot-boundary AppendEntries rules.
+
+    Covers:
+    1. Multi-chunk reassembly (`offset`, `done`) and Figure 13 #6 (retaining matching suffix).
+    2. Ignoring stale snapshots whose `last_included_index <= commit_index`.
+    3. Overlapping `AppendEntries` starting behind `snapshot_index` (trim prefix, apply new tail).
+    4. Figure 13 #7 (discarding the entire conflicting log when a higher snapshot arrives).
+    5. Completely behind-snapshot `AppendEntries` replying safely with `match_index=snapshot_index`.
+    6. Rejecting stale-term and out-of-order/bad-offset snapshot chunks.
+    7. Leader step-down on higher-term `InstallSnapshotResponse` while ignoring stale replies.
+
+    Why it matters: Off-by-one bugs at the snapshot boundary cause index crashes, lost committed
+    suffixes, or stale state resurrection after delayed network packets.
+    """
+    # 1. Multi-chunk InstallSnapshot reassembly + Figure 13 #6 (retain matching suffix).
     follower = RaftCore(
         "n2",
         ["n1", "n3"],
@@ -348,6 +433,7 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
             ),
         )
     )
+    # Chunk 1 has done=False, so nothing is installed yet.
     assert not any(isinstance(e, InstallSnapshotEffect) for e in eff_c1)
 
     eff_c2 = follower.step(
@@ -368,12 +454,12 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
     assert isinstance(eff_c2[0], PersistEffect)
     assert eff_c2[0].snapshot == Snapshot(2, 2, b"part1-part2")
     assert any(isinstance(e, InstallSnapshotEffect) for e in eff_c2)
-    # Matching suffix entry at index 3 was RETAINED (Figure 13 #6)!
+    # Matching suffix entry at index 3 was RETAINED (Figure 13 #6).
     assert [e.index for e in follower.log] == [2, 3]
     assert follower.log[1] == _cmd(3, 2, b"c")
     assert follower.commit_index == 2
 
-    # 2. Stale InstallSnapshot (last_included_index <= commit_index) ignored cleanly
+    # 2. Stale InstallSnapshot (last_included_index <= commit_index) ignored cleanly.
     eff_stale = follower.step(
         RpcReceivedEvent(
             now_ms=30,
@@ -392,7 +478,7 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
     assert not any(isinstance(e, InstallSnapshotEffect) for e in eff_stale)
     assert follower.snapshot_index == 2
 
-    # 3. Stale overlapping AppendEntries behind snapshot boundary handled safely
+    # 3. Stale overlapping AppendEntries behind snapshot boundary trims prefix and appends index 4.
     eff_ae = follower.step(
         RpcReceivedEvent(
             now_ms=40,
@@ -411,7 +497,7 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
     assert resp_ae == AppendEntriesResponse(term=2, success=True, match_index=4)
     assert [e.index for e in follower.log] == [2, 3, 4]
 
-    # 4. Figure 13 #7: conflicting log discarded entirely on higher snapshot
+    # 4. Figure 13 #7: conflicting log discarded entirely on higher snapshot.
     eff_discard = follower.step(
         RpcReceivedEvent(
             now_ms=50,
@@ -431,7 +517,7 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
     assert [e.index for e in follower.log] == [10]
     assert follower.commit_index == 10
 
-    # 5. Completely behind-snapshot AppendEntriesRequest returns success with snapshot_index
+    # 5. Completely behind-snapshot AppendEntriesRequest returns success with snapshot_index.
     eff_behind = follower.step(
         RpcReceivedEvent(
             now_ms=55,
@@ -449,7 +535,7 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
     resp_behind = next(e.message for e in eff_behind if isinstance(e, SendRpcEffect))
     assert resp_behind == AppendEntriesResponse(term=5, success=True, match_index=10)
 
-    # 6. Stale-term InstallSnapshotRequest rejected & bad-offset chunk rejected
+    # 6. Stale-term InstallSnapshotRequest rejected & bad-offset chunk rejected.
     eff_old_term = follower.step(
         RpcReceivedEvent(
             now_ms=60,
@@ -486,7 +572,7 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
     resp_bad = next(e.message for e in eff_bad_off if isinstance(e, SendRpcEffect))
     assert resp_bad == InstallSnapshotResponse(term=5, last_included_index=0)
 
-    # 7. Leader steps down on higher-term InstallSnapshotResponse and ignores stale-term reply
+    # 7. Leader steps down on higher-term InstallSnapshotResponse and ignores stale-term reply.
     from raft import ElectionTimeoutEvent, RequestVoteResponse, ResetElectionTimerEffect, StartEvent
 
     leader = RaftCore(
@@ -507,6 +593,7 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
     )
     assert leader.role is Role.LEADER
     assert leader.current_term == 3
+    # Lower-term response (term 2) is ignored; higher-term response (term 6) triggers step-down.
     assert (
         leader.step(
             RpcReceivedEvent(
@@ -533,6 +620,16 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
 
 
 async def test_e2e_kv_auto_compaction_and_install_snapshot_catch_up(tmp_path: Path) -> None:
+    """End-to-end TCP + WAL test: auto-compaction, lagging follower catch-up, and leader failover.
+
+    Scenario: Stop one follower in a real 3-node TCP cluster, write 10 KV keys (exceeding
+    `snapshot_threshold_entries=5` so the leader auto-compacts to `snapshot.dat`), restart the
+    stopped follower so it catches up via `InstallSnapshot`, then kill the leader and verify the
+    remaining two nodes serve linearizable `get` and `cas` operations.
+
+    Why it matters: Validates the full production wiring (`RaftNode`, `AsyncioTcpTransport`,
+    `FileWalStorage`, and `KVStateMachine`) across compaction and failover.
+    """
     node_ids = ("n1", "n2", "n3")
     cfg = RaftConfig(
         election_timeout_min_ms=100,
@@ -664,7 +761,15 @@ async def test_e2e_kv_auto_compaction_and_install_snapshot_catch_up(tmp_path: Pa
 
 
 async def test_figure_13_rule_7_truncates_conflicting_suffix_on_disk(tmp_path: Path) -> None:
-    """R1-PROTO-1: InstallSnapshot with conflicting log must truncate suffix on disk too."""
+    """R1-PROTO-1: InstallSnapshot with conflicting log must truncate suffix on disk too.
+
+    Scenario: Follower holds conflicting uncommitted entries 1..5 (term 1). Leader in term 3 sends
+    a snapshot at index 3 (term 3), followed by entry 4 (term 3). Then the follower reboots from
+    both FileWalStorage and SegmentedWalStorage.
+
+    Why it matters: If `InstallSnapshot` did not emit `truncate_from=1` to disk, stale entries 4..5
+    (term 1) would survive in the WAL and collide with the new term-3 log on restart.
+    """
     from raft import (
         AppendEntriesRequest,
         PersistEffect,

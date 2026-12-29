@@ -1,4 +1,23 @@
-"""Real asyncio RaftNode tests over AsyncioTcpTransport + FileWalStorage."""
+"""Real asyncio RaftNode tests over AsyncioTcpTransport + FileWalStorage.
+
+While the deterministic DES tests exercise `RaftCore` in virtual time, this
+suite runs the real `RaftNode` async actor on Python's `asyncio` event loop
+with real TCP loopback sockets, real timers, and disk-backed WAL storage
+(including `fsync=True`).
+
+It verifies:
+1. Live 3-node cluster election, writes, ReadIndex barriers, follower restart
+   catch-up from disk, and leader failover.
+2. Clean error reporting when calling a stopped node or timing out without a
+   quorum (`NodeStoppedError`, `ProposalTimeoutError`).
+3. Actor shutdown ordering so `stop()` queued behind batched client proposals
+   never deadlocks.
+4. Storage I/O failure boundaries: a disk-full `OSError` in `persist()` must
+   fail all waiting callers cleanly and stop the actor rather than leaving it
+   in a half-alive zombie state.
+5. Defensive rejection of malformed `AppendEntries` RPCs before they can touch
+   or corrupt the WAL.
+"""
 
 from __future__ import annotations
 
@@ -27,11 +46,14 @@ from raft import (
 
 
 class _RecordingSM:
+    """Minimal state machine that records every applied command in strict index order."""
+
     def __init__(self) -> None:
         self.commands: list[bytes] = []
         self.last_applied: LogIndex = 0
 
     def apply(self, index: LogIndex, command: bytes) -> bytes:
+        # Enforce strictly increasing log index application on every node.
         assert index > self.last_applied
         self.last_applied = index
         self.commands.append(command)
@@ -46,6 +68,7 @@ class _RecordingSM:
 
 
 async def _wait_for_leader(nodes: dict[NodeId, RaftNode], timeout: float = 5.0) -> NodeId:
+    """Poll until exactly one node in `nodes` reports Role.LEADER, or fail on timeout."""
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         leaders = [nid for nid, n in nodes.items() if n.status().role is Role.LEADER]
@@ -61,6 +84,7 @@ async def _wait_for_commands(
     node_ids: tuple[NodeId, ...],
     timeout: float = 5.0,
 ) -> None:
+    """Poll until every listed node's state machine has applied `expected` commands."""
     deadline = asyncio.get_running_loop().time() + timeout
     while asyncio.get_running_loop().time() < deadline:
         if all(sms[nid].commands == expected for nid in node_ids):
@@ -72,6 +96,16 @@ async def _wait_for_commands(
 
 
 async def test_three_node_real_asyncio_cluster_failover_and_restart(tmp_path: Path) -> None:
+    """End-to-end 3-node live cluster test: writes, follower restart, and leader failover.
+
+    Why this matters:
+    Proves that `RaftNode`, `AsyncioTcpTransport`, and `FileWalStorage` (with
+    real `fsync=True`) work together under real wall-clock timers:
+    - A restarted follower replays its WAL from disk and catches up on entries
+      committed while it was offline.
+    - Killing the leader causes the two survivors to elect a new leader and
+      continue accepting writes without losing any prior commands.
+    """
     node_ids = ("n1", "n2", "n3")
     # This test runs with real os.fsync() enabled on every node; keep election timeouts well
     # above slow virtualized CI disk fsync latency (which can spike to 50-150 ms) so normal
@@ -95,6 +129,7 @@ async def test_three_node_real_asyncio_cluster_failover_and_restart(tmp_path: Pa
     for t in transports.values():
         await t.start()
     try:
+        # Connect each node to the ephemeral loopback ports bound by its peers.
         for nid, t in transports.items():
             for peer_id, peer_t in transports.items():
                 if peer_id != nid:
@@ -113,6 +148,7 @@ async def test_three_node_real_asyncio_cluster_failover_and_restart(tmp_path: Pa
             )
             await nodes[nid].start()
 
+        # Phase 1: Elect a leader, commit two commands, and verify ReadIndex barrier.
         leader = await _wait_for_leader(nodes)
         r1 = await nodes[leader].submit(b"hello", timeout=3.0)
         r2 = await nodes[leader].submit(b"world", timeout=3.0)
@@ -121,7 +157,8 @@ async def test_three_node_real_asyncio_cluster_failover_and_restart(tmp_path: Pa
         assert await nodes[leader].read_barrier(timeout=3.0) == r2.index
         await _wait_for_commands(sms, [b"hello", b"world"], node_ids)
 
-        # Stop a follower, commit more, restart from FileWalStorage -> full replay catch-up
+        # Phase 2: Stop one follower, commit while it is offline, then reboot it from
+        # its FileWalStorage directory on the same port -> full WAL replay + catch-up.
         follower = next(n for n in node_ids if n != leader)
         follower_port = transports[follower].bound_port
         await nodes[follower].stop()
@@ -153,7 +190,8 @@ async def test_three_node_real_asyncio_cluster_failover_and_restart(tmp_path: Pa
         await nodes[follower].start()
         await _wait_for_commands(sms, [b"hello", b"world", b"while-down"], node_ids)
 
-        # Stop leader -> remaining two elect a new leader and commit
+        # Phase 3: Stop the leader -> remaining 2 nodes form a majority, elect a new
+        # leader, and commit a new command preserving all prior state.
         await nodes[leader].stop()
         remaining = {k: v for k, v in nodes.items() if k != leader}
         new_leader = await _wait_for_leader(remaining)
@@ -174,7 +212,19 @@ async def test_three_node_real_asyncio_cluster_failover_and_restart(tmp_path: Pa
 
 
 async def test_stopped_node_and_timeout_errors() -> None:
+    """Verify stopped-node guards and client timeouts when a leader loses peer connectivity.
+
+    Why this matters:
+    Calling `submit()` or `read_barrier()` before `start()` must fail fast with
+    `NodeStoppedError` instead of hanging on an unstarted queue. Once running,
+    if a leader is partitioned from all followers (`_DeadTransport`), client
+    calls must honor their `timeout` and raise structured `ProposalTimeoutError`
+    carrying `operation` and `node_id` for diagnostics.
+    """
+
     class _DeadTransport:
+        """No-op transport that drops all outbound RPCs to simulate total isolation."""
+
         async def start(self) -> None:
             pass
 
@@ -210,6 +260,7 @@ async def test_stopped_node_and_timeout_errors() -> None:
             check_quorum=False,
         ),
     )
+    # Before start(), status is inspectable and client calls raise NodeStoppedError.
     assert node.status().role is Role.FOLLOWER
     assert node.status().voters == ("n1", "n2", "n3")
     assert node.is_running is False
@@ -238,6 +289,8 @@ async def test_stopped_node_and_timeout_errors() -> None:
         await _wait_for_leader({"n1": node}, timeout=1.0)
         assert node.is_leader is True
 
+        # With peers unreachable, neither writes nor ReadIndex barriers can reach quorum,
+        # so both must time out cleanly with rich error metadata.
         with pytest.raises(ProposalTimeoutError) as p_exc:
             await node.submit(b"stuck", timeout=0.05)
         assert p_exc.value.operation == "submit"
@@ -250,9 +303,19 @@ async def test_stopped_node_and_timeout_errors() -> None:
 
 
 async def test_stop_behind_queued_proposal_does_not_deadlock() -> None:
-    """R1-PROTO-3 / R1-SEC-3: stop() enqueued behind ClientProposalEvent must not deadlock."""
+    """R1-PROTO-3 / R1-SEC-3: stop() enqueued behind ClientProposalEvent must not deadlock.
+
+    Why this matters:
+    `RaftNode`'s actor loop drains consecutive `ClientProposalEvent`s into a
+    batch to amortize `fsync`. If `stop()` pushes its `_STOP` sentinel onto the
+    queue right behind a queued proposal while the actor is blocked in
+    `storage.persist()`, a naive batch loop that swallows or drops the `_STOP`
+    sentinel during lookahead would hang `stop()` forever.
+    """
 
     class _BlockingStorage(InMemoryStorage):
+        """Storage stub that pauses inside persist() until the test opens `gate`."""
+
         def __init__(self) -> None:
             super().__init__()
             self.gate = asyncio.Event()
@@ -316,17 +379,30 @@ async def test_stop_behind_queued_proposal_does_not_deadlock() -> None:
     await asyncio.sleep(0)
     stop_task = asyncio.create_task(node.stop())
     await asyncio.sleep(0)
+    # Release the paused persist() so the actor drains [ClientProposalEvent, _STOP].
     storage.gate.set()
 
+    # stop() must complete promptly and wake the pending proposal with NodeStoppedError.
     await asyncio.wait_for(stop_task, timeout=1.0)
     with pytest.raises(NodeStoppedError):
         await prop_task
 
 
 async def test_actor_loop_storage_failure_fails_all_waiters_and_cleans_up() -> None:
-    """R1-API-1 / R1-PROTO-5: storage.persist() failure must not zombie RaftNode or hang waiters."""
+    """R1-API-1 / R1-PROTO-5: storage.persist() failure must not zombie RaftNode or hang waiters.
+
+    Why this matters:
+    In Raft, if `storage.persist()` fails (e.g., disk full `OSError`) *after*
+    `RaftCore.step()` already mutated in-memory state, continuing to run would
+    violate durability (in-memory term/log now diverges from disk!). The actor
+    loop must therefore crash cleanly: fail every pending future (`submit` and
+    `compact_log`) with the root cause, mark the node stopped so new calls fail
+    immediately, and re-raise the error on the first `stop()`.
+    """
 
     class _FailingStorage(InMemoryStorage):
+        """Storage stub that raises OSError('disk full') once `fail_next` is toggled on."""
+
         def __init__(self) -> None:
             super().__init__()
             self.fail_next = False
@@ -384,30 +460,40 @@ async def test_actor_loop_storage_failure_fails_all_waiters_and_cleans_up() -> N
     await _wait_for_leader({"n1": node})
     await node.submit(b"ok-before-fail", timeout=1.0)
 
+    # Trigger disk-full failure while both a proposal and a log compaction are queued.
     storage.fail_next = True
     p_task = asyncio.create_task(node.submit(b"boom", timeout=2.0))
     c_task = asyncio.create_task(node.compact_log())
 
+    # Both waiters must wake up promptly with the underlying OSError (no hangs!).
     with pytest.raises(OSError, match="disk full"):
         await asyncio.wait_for(p_task, timeout=1.0)
     with pytest.raises(OSError, match="disk full"):
         await asyncio.wait_for(c_task, timeout=1.0)
 
+    # Actor has transitioned to stopped; subsequent submissions fail immediately.
     assert node._running is False
     with pytest.raises(NodeStoppedError):
         await node.submit(b"after-crash", timeout=1.0)
+    # First stop() surfaces the fatal actor error; second stop() is a clean no-op.
     with pytest.raises(OSError, match="disk full"):
         await node.stop()
-    # Second stop() is a clean no-op.
     await node.stop()
 
 
 async def test_malformed_append_entries_rejected_without_crashing_or_corrupting() -> None:
-    """R1-SEC-1: Non-contiguous entries or invalid CONFIG bytes must not crash or brick WAL."""
+    """R1-SEC-1: Non-contiguous entries or invalid CONFIG bytes must not crash or brick WAL.
+
+    Why this matters:
+    If a buggy or rogue peer sends an `AppendEntriesRequest` with a gap in log
+    indices (index 99 after prev_log_index 0) or an unparseable/empty `CONFIG`
+    voter list, persisting it would permanently brick the follower on reboot.
+    `RaftCore` must validate the entire batch before mutating term or log.
+    """
     from raft import AppendEntriesRequest, EntryKind, LogEntry, RaftCore, RpcReceivedEvent
 
     core = RaftCore("n2", ["n1", "n3"])
-    # 1. Non-contiguous index (prev_log_index=0, entry.index=99)
+    # 1. Non-contiguous index (prev_log_index=0, but first entry claims index=99).
     bad_idx = AppendEntriesRequest(
         term=2,
         leader_id="n1",
@@ -420,7 +506,7 @@ async def test_malformed_append_entries_rejected_without_crashing_or_corrupting(
     assert core.current_term == 0
     assert core.status().last_log_index == 0
 
-    # 2. Invalid CONFIG payload (non-JSON bytes)
+    # 2. Invalid CONFIG payload (non-UTF-8 / non-JSON bytes).
     bad_cfg = AppendEntriesRequest(
         term=2,
         leader_id="n1",
@@ -433,7 +519,7 @@ async def test_malformed_append_entries_rejected_without_crashing_or_corrupting(
     assert core.current_term == 0
     assert core.status().last_log_index == 0
 
-    # 3. Empty CONFIG voter list
+    # 3. Empty CONFIG voter list (`[]`) would leave a 0-node cluster with quorum 0.
     empty_cfg = AppendEntriesRequest(
         term=2,
         leader_id="n1",

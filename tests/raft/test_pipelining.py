@@ -1,4 +1,12 @@
-"""Tests for AppendEntries pipelining and group-commit proposal batching."""
+"""Tests for AppendEntries pipelining and group-commit proposal batching.
+
+Covers the two throughput optimizations that let Raft saturate network/disk links safely:
+- **Group-commit batching**: Coalescing concurrent client submits into a single WAL `persist()`
+  and a single `AppendEntriesRequest` per peer while preserving strict FIFO ordering.
+- **AppendEntries pipelining**: Advancing `next_index` optimistically (bounded by
+  `max_inflight_msgs`) once a follower leaves probe mode, avoiding quadratic resends while
+  gracefully dropping back to probe mode after packet loss.
+"""
 
 from __future__ import annotations
 
@@ -48,7 +56,11 @@ def _elect_leader_core(
     max_inflight_msgs: int = 64,
     exit_probe: bool = True,
 ) -> RaftCore:
-    """Create a 3-node RaftCore for n1 and drive it to LEADER (optionally exiting probe mode)."""
+    """Create a 3-node RaftCore for n1 and drive it to LEADER (optionally exiting probe mode).
+
+    When `exit_probe=True`, both peers acknowledge the election NOOP at index 1 so the leader
+    switches them from conservative probe mode into optimistic pipelined replicate mode.
+    """
     cfg = RaftConfig(
         pre_vote=False,
         append_noop_on_election=True,
@@ -80,6 +92,7 @@ def _elect_leader_core(
 
 
 def _ae_to(effects: Sequence[RaftEffect], peer: str) -> list[AppendEntriesRequest]:
+    """Return every AppendEntriesRequest addressed to `peer` from a list of RaftCore effects."""
     return [
         eff.message
         for eff in effects
@@ -90,6 +103,11 @@ def _ae_to(effects: Sequence[RaftEffect], peer: str) -> list[AppendEntriesReques
 
 
 def test_max_inflight_and_batch_size_validation() -> None:
+    """Reject zero-sized pipeline windows or proposal batch limits in `RaftConfig`.
+
+    Why it matters: `max_inflight_msgs=0` would permanently block all pipelined replication, and
+    `max_batch_size=0` would prevent the node from ever draining queued client proposals.
+    """
     with pytest.raises(ValueError, match="max_inflight_msgs"):
         RaftConfig(max_inflight_msgs=0)
     with pytest.raises(ValueError, match="max_batch_size"):
@@ -97,7 +115,13 @@ def test_max_inflight_and_batch_size_validation() -> None:
 
 
 def test_client_proposal_batch_event_single_persist_and_rpc() -> None:
-    """A proposal batch produces one PersistEffect and one AppendEntriesRequest per peer."""
+    """A proposal batch produces one PersistEffect and one AppendEntriesRequest per peer.
+
+    Why it matters: Amortizing disk fsyncs and network frames across a batch of concurrent client
+    writes multiplies write throughput without changing Raft's safety guarantees. Also verifies
+    empty batches are no-ops, single-node leaders commit immediately, and followers reject every
+    proposal ID in the batch.
+    """
     leader = _elect_leader_core(pipeline=True, exit_probe=True)
 
     # Empty batch is a no-op.
@@ -131,6 +155,8 @@ def test_client_proposal_batch_event_single_persist_and_rpc() -> None:
 
 
 class _EchoStateMachine(StateMachine):
+    """Minimal in-memory state machine that records and echoes every applied command."""
+
     def __init__(self) -> None:
         self.applied: list[tuple[LogIndex, bytes]] = []
 
@@ -172,7 +198,15 @@ class _CountingDelayedStorage(InMemoryStorage):
 
 
 async def test_raft_node_coalesces_concurrent_submits_and_preserves_order() -> None:
-    """RaftNode batches queued submits into fewer persist() calls without losing FIFO order."""
+    """RaftNode batches queued submits into fewer persist() calls without losing FIFO order.
+
+    Scenario: Fire 24 concurrent `node.submit()` coroutines followed by a `read_barrier()` against
+    a storage backend with an 8ms write delay so requests pile up while the first persist runs.
+
+    Why it matters: Proves `RaftNode`'s group-commit loop coalesces waiting writes (1-4 persists
+    instead of 24) while keeping strict FIFO order and ensuring the trailing read barrier sees all
+    24 prior writes.
+    """
     storage = _CountingDelayedStorage(delay_s=0.008)
     transport = AsyncioTcpTransport("n1", "127.0.0.1", 0, {})
     sm = _EchoStateMachine()
@@ -211,7 +245,12 @@ async def test_raft_node_coalesces_concurrent_submits_and_preserves_order() -> N
 
 
 def test_pipelining_avoids_quadratic_resends_vs_non_pipelined() -> None:
-    """10 back-to-back proposals send 10 entries total with pipelining vs 55 without."""
+    """10 back-to-back proposals send 10 entries total with pipelining vs 55 without.
+
+    Why it matters: Without pipelining, `next_index` does not advance until an ack arrives, so
+    every new proposal re-transmits the entire unacknowledged suffix (1 + 2 + ... + 10 = 55
+    entries). Optimistically advancing `next_index` keeps wire cost linear (O(N) vs O(N^2)).
+    """
     pipe_leader = _elect_leader_core(pipeline=True, exit_probe=True)
     nopipe_leader = _elect_leader_core(pipeline=False, exit_probe=True)
 
@@ -239,7 +278,12 @@ def test_pipelining_avoids_quadratic_resends_vs_non_pipelined() -> None:
 
 
 def test_probe_mode_waits_for_first_success_before_pipelining() -> None:
-    """Right after election (probe mode), next_index does not jump optimistically."""
+    """Right after election (probe mode), next_index does not jump optimistically.
+
+    Why it matters: Immediately after winning an election, the leader does not yet know where each
+    follower's log matches. Staying in probe mode until the first successful ack avoids blasting
+    pipelined packets at a lagging or divergent follower that would only reject them.
+    """
     leader = _elect_leader_core(pipeline=True, exit_probe=False)
     assert leader.next_index["n2"] == 1
 
@@ -265,7 +309,12 @@ def test_probe_mode_waits_for_first_success_before_pipelining() -> None:
 
 
 def test_max_inflight_window_caps_and_refills_on_ack() -> None:
-    """When max_inflight_msgs is reached, new writes pause until an ack frees a slot."""
+    """When max_inflight_msgs is reached, new writes pause until an ack frees a slot.
+
+    Why it matters: Flow control prevents a slow follower from causing unbounded in-flight buffers
+    on the leader, while empty heartbeats and ReadIndex pings MUST bypass the data cap so liveness
+    and linearizable reads never stall behind heavy write bursts.
+    """
     leader = _elect_leader_core(pipeline=True, max_inflight_msgs=3, exit_probe=True)
 
     # First 3 writes fill the window for n2 (indices 2, 3, 4).
@@ -307,7 +356,16 @@ def test_max_inflight_window_caps_and_refills_on_ack() -> None:
 
 
 def test_dropped_pipelined_packet_recovers_and_stale_rejection_ignored() -> None:
-    """A log-mismatch rejection resets to probe mode; a stale rejection is ignored."""
+    """A log-mismatch rejection resets to probe mode; a stale rejection is ignored.
+
+    Scenario: Pipeline indices 2, 3, 4. Packet 2 is dropped, so `n2` rejects packet 3 with
+    `conflict_index=2`. The leader drops back to probe mode and retransmits `[2, 3, 4]`. After
+    `n2` confirms index 4, a delayed stale rejection (`conflict_index=2`) arrives and is ignored.
+
+    Why it matters: Packet loss during pipelining creates temporary gaps on followers. Falling back
+    to probe repairs the gap cleanly, while ignoring stale rejections (behind `match_index`) keeps
+    the peer from flapping back out of replicate mode on delayed packets.
+    """
     leader = _elect_leader_core(pipeline=True, max_inflight_msgs=8, exit_probe=True)
 
     # Pipeline indices 2, 3, 4 to n2.
@@ -368,7 +426,12 @@ def test_dropped_pipelined_packet_recovers_and_stale_rejection_ignored() -> None
 
 
 def test_des_chaos_with_tight_pipeline_window() -> None:
-    """Pipelining with max_inflight_msgs=4 stays linearizable & safe under drops/reordering."""
+    """Pipelining with max_inflight_msgs=4 stays linearizable & safe under drops/reordering.
+
+    Why it matters: Stress-tests window backpressure, probe-mode fallback, and retransmission
+    under 25% packet loss and reordering while the DES InvariantMonitor verifies safety on every
+    step and full liveness resumes once packet loss stops.
+    """
     cfg = RaftConfig(pipeline=True, max_inflight_msgs=4)
     cluster = SimulatedCluster(
         ("n1", "n2", "n3", "n4", "n5"),
@@ -401,7 +464,11 @@ def test_des_chaos_with_tight_pipeline_window() -> None:
 
 
 async def test_benchmark_compare_smoke() -> None:
-    """Smoke-test benchmark runner and comparison formatter end-to-end."""
+    """Smoke-test benchmark runner and comparison formatter end-to-end.
+
+    Why it matters: Ensures the throughput benchmark suite and baseline-vs-pipelined comparison
+    table stay compatible with `RaftConfig` and never silently break during changes.
+    """
     base = await run_suite(
         num_nodes=3,
         storage_mode="memory",

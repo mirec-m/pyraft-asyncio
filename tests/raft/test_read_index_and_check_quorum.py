@@ -1,4 +1,11 @@
-"""Phase 4C tests: ReadIndex (§6.4 zero-log linearizable reads) & Check-Quorum (§9.6)."""
+"""Phase 4C tests: ReadIndex (§6.4 zero-log linearizable reads) & Check-Quorum (§9.6).
+
+Tests two essential production Raft extensions:
+- **ReadIndex (§6.4)**: Confirms leadership via a lightweight tagged heartbeat round instead of
+  appending a NOOP entry to the WAL, giving linearizable reads with zero disk writes.
+- **Check-Quorum (§9.6)**: Lets a partitioned "zombie" leader detect quorum loss on its own and
+  step down quickly so clients fail fast instead of hanging until the network heals.
+"""
 
 from __future__ import annotations
 
@@ -33,6 +40,12 @@ from tests.harness.des import SimulatedCluster
 
 @pytest.mark.parametrize("node_ids", [("n1",), ("n1", "n2", "n3"), ("n1", "n2", "n3", "n4", "n5")])
 def test_read_index_performs_zero_log_writes_and_zero_persists(node_ids: tuple[str, ...]) -> None:
+    """Execute 20 consecutive ReadIndex barriers and assert zero Raft log or WAL growth.
+
+    Why it matters: Log-based read barriers append and fsync a NOOP entry for every read, which
+    throttles read-heavy workloads. ReadIndex proves leadership via heartbeats alone while still
+    guaranteeing linearizable reads at the exact `cmd_idx`.
+    """
     cluster = SimulatedCluster(
         node_ids,
         seed=401,
@@ -50,7 +63,7 @@ def test_read_index_performs_zero_log_writes_and_zero_persists(node_ids: tuple[s
     log_len_before = len(cluster.node(leader).log)
     storage_len_before = len(cluster.storage(leader).entries)
 
-    # Execute 20 consecutive ReadIndex barriers -> log and storage MUST NOT grow at all!
+    # Execute 20 consecutive ReadIndex barriers -> log and storage MUST NOT grow at all.
     for _ in range(20):
         bid = cluster.read_barrier(leader)
         assert cluster.run_until(lambda bid=bid: bid in cluster.ready_read_barriers, max_ms=2_000)  # type: ignore[misc]
@@ -63,6 +76,19 @@ def test_read_index_performs_zero_log_writes_and_zero_persists(node_ids: tuple[s
 
 
 def test_read_index_ignores_stale_ctx_and_accepts_log_mismatch_ack() -> None:
+    """Unit-test ReadIndex queuing before NOOP commit, `heartbeat_ctx` filtering, and mismatch acks.
+
+    Scenario:
+    1. A ReadBarrier arrives before the leader's term-1 NOOP commits -> must wait until commit.
+    2. Once the NOOP commits, ReadIndex starts round `heartbeat_ctx=1`.
+    3. A stale ack with `heartbeat_ctx=0` must NOT satisfy round 1 (it could predate the read).
+    4. Even a log-mismatch reply (`success=False`) carrying `term=1, heartbeat_ctx=1` DOES confirm
+       the peer still recognizes this leader in term 1, resolving the read barrier.
+
+    Why it matters: Accepting stale `heartbeat_ctx=0` replies could let a deposed leader serve a
+    stale read; rejecting `success=False` replies would stall reads whenever a follower is catching
+    up its log.
+    """
     core = RaftCore(
         "n1",
         ["n2", "n3"],
@@ -85,11 +111,11 @@ def test_read_index_ignores_stale_ctx_and_accepts_log_mismatch_ack() -> None:
     )
     assert core.role is Role.LEADER
 
-    # ReadBarrier BEFORE current-term NOOP commits -> queued cleanly until NOOP commits!
+    # ReadBarrier BEFORE current-term NOOP commits -> queued cleanly until NOOP commits.
     eff_queued = core.step(ReadBarrierEvent(now_ms=206, barrier_id=10))
     assert not any(isinstance(e, (PersistEffect, ReadBarrierReadyEffect)) for e in eff_queued)
 
-    # n2 acks NOOP (index 1) -> commits NOOP and immediately kicks off ReadIndex round ctx=1!
+    # n2 acks NOOP (index 1) -> commits NOOP and immediately kicks off ReadIndex round ctx=1.
     eff_noop_ack = core.step(
         RpcReceivedEvent(
             now_ms=210,
@@ -106,7 +132,7 @@ def test_read_index_ignores_stale_ctx_and_accepts_log_mismatch_ack() -> None:
     ]
     assert any(m.heartbeat_ctx == 1 for m in sent_ae)
 
-    # Stale reply with heartbeat_ctx=0 MUST NOT resolve ReadIndex round 1!
+    # Stale reply with heartbeat_ctx=0 MUST NOT resolve ReadIndex round 1.
     eff_stale = core.step(
         RpcReceivedEvent(
             now_ms=212,
@@ -116,7 +142,7 @@ def test_read_index_ignores_stale_ctx_and_accepts_log_mismatch_ack() -> None:
     )
     assert not any(isinstance(e, ReadBarrierReadyEffect) for e in eff_stale)
 
-    # Even a log-mismatch reply (success=False) with term=1, heartbeat_ctx=1 confirms leadership!
+    # Even a log-mismatch reply (success=False) with term=1, heartbeat_ctx=1 confirms leadership.
     eff_ready = core.step(
         RpcReceivedEvent(
             now_ms=215,
@@ -128,6 +154,11 @@ def test_read_index_ignores_stale_ctx_and_accepts_log_mismatch_ack() -> None:
 
 
 def test_log_based_read_barrier_fallback_when_read_index_disabled() -> None:
+    """Verify `use_read_index=False` falls back to committing a NOOP log entry for read barriers.
+
+    Why it matters: Ensures the simpler Raft §8 log-based read barrier still works when ReadIndex
+    is explicitly turned off in configuration.
+    """
     cluster = SimulatedCluster(
         ("n1", "n2", "n3"),
         seed=402,
@@ -148,6 +179,16 @@ def test_log_based_read_barrier_fallback_when_read_index_disabled() -> None:
 
 
 def test_check_quorum_isolated_leader_steps_down_without_waiting_for_heal() -> None:
+    """Verify Check-Quorum (§9.6) forces a partitioned "zombie" leader to step down proactively.
+
+    Scenario: Partition `[old_leader, f1]` from the 3-node majority, submit a write and a read
+    barrier to `old_leader`, and DO NOT heal the partition.
+
+    Why it matters: Without Check-Quorum, a partitioned leader stays in LEADER state indefinitely,
+    causing clients routed to it to hang until timeout. Check-Quorum notices missing peer replies,
+    steps down without bumping `current_term`, rejects in-flight requests with `leadership_lost`,
+    and fails subsequent requests immediately with `not_leader`.
+    """
     nodes = ("n1", "n2", "n3", "n4", "n5")
     cluster = SimulatedCluster(
         nodes,
@@ -170,30 +211,35 @@ def test_check_quorum_isolated_leader_steps_down_without_waiting_for_heal() -> N
     p0 = cluster.submit(old_leader, b"init")
     assert cluster.run_until(lambda: p0 in cluster.committed_proposals, max_ms=2_000)
 
-    # Partition [old_leader, f1] (minority) from [f2, f3, f4] (majority)
+    # Partition [old_leader, f1] (minority) from [f2, f3, f4] (majority).
     others = [n for n in nodes if n != old_leader]
     cluster.partition((old_leader, others[0]), tuple(others[1:]))
 
-    # Submit a proposal & read barrier to the partitioned leader BEFORE Check-Quorum fires
+    # Submit a proposal & read barrier to the partitioned leader BEFORE Check-Quorum fires.
     p_stuck = cluster.submit(old_leader, b"stuck")
     b_stuck = cluster.read_barrier(old_leader)
 
-    # Without healing the partition, Check-Quorum MUST step down old_leader quickly!
+    # Without healing the partition, Check-Quorum MUST step down old_leader quickly.
     assert cluster.run_until(lambda: cluster.node(old_leader).role is Role.FOLLOWER, max_ms=1_000)
     assert p_stuck in cluster.rejected_proposals
     assert cluster.rejected_proposals[p_stuck][0] == "leadership_lost"
     assert b_stuck in cluster.rejected_read_barriers
     assert cluster.rejected_read_barriers[b_stuck][0] == "leadership_lost"
-    # Stepping down did NOT inflate old_leader's term!
+    # Stepping down did NOT inflate old_leader's term.
     assert cluster.node(old_leader).current_term == old_term
 
-    # Subsequent calls on old_leader fail fast with not_leader!
+    # Subsequent calls on old_leader fail fast with not_leader so clients redirect immediately.
     b_fast = cluster.read_barrier(old_leader)
     assert cluster.run_until(lambda: b_fast in cluster.rejected_read_barriers, max_ms=200)
     assert cluster.rejected_read_barriers[b_fast][0] == "not_leader"
 
 
 def test_check_quorum_stays_leader_when_minority_crashes() -> None:
+    """Confirm Check-Quorum does NOT step down when a minority (2 of 5) crashes.
+
+    Why it matters: Three surviving nodes still form a majority quorum; Check-Quorum must keep
+    the leader stable in the same term and able to serve linearizable reads.
+    """
     nodes = ("n1", "n2", "n3", "n4", "n5")
     cluster = SimulatedCluster(
         nodes,
@@ -207,7 +253,7 @@ def test_check_quorum_stays_leader_when_minority_crashes() -> None:
     assert leader is not None
     term = cluster.node(leader).current_term
 
-    # Crash 2 followers (3 of 5 still alive = majority!) -> leader MUST stay leader!
+    # Crash 2 followers (3 of 5 still alive = majority) -> leader MUST stay leader.
     followers = [n for n in nodes if n != leader]
     cluster.crash_node(followers[0])
     cluster.crash_node(followers[1])
@@ -223,6 +269,11 @@ def test_check_quorum_stays_leader_when_minority_crashes() -> None:
 
 
 async def test_e2e_kv_read_index_zero_log_growth_over_tcp(tmp_path: Path) -> None:
+    """End-to-end TCP + WAL test: 15 linearizable `KVClient.get()` calls add zero Raft log entries.
+
+    Why it matters: Verifies the full `KVClient -> KVNode -> RaftNode -> AsyncioTcpTransport`
+    ReadIndex path returns linearizable values without touching the WAL.
+    """
     node_ids = ("n1", "n2", "n3")
     cfg = RaftConfig(
         election_timeout_min_ms=100,

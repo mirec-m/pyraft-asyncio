@@ -1,5 +1,10 @@
 """Standard-compliant Python 3.12+ asyncio Raft consensus library.
 
+Quick Start Map:
+  Most applications only need three things: implement ``StateMachine``, pick a ``Storage``
+  (``FileWalStorage`` or ``SegmentedWalStorage``) and a ``Transport`` (``AsyncioTcpTransport``
+  or ``AsyncioUdpTransport``), and wire them into ``RaftNode``.
+
 Public API Overview:
   - **High-Level Asyncio Runtime**: ``RaftNode``, ``RaftConfig``, ``StateMachine``,
     ``Storage``, ``Transport``, ``RaftNodeProtocol``, ``ApplyResult``, ``NodeStatus``,
@@ -10,8 +15,8 @@ Public API Overview:
   - **Exceptions**: ``RaftError``, ``NotLeaderError``, ``LeadershipLostError``,
     ``ProposalTimeoutError``, ``NodeStoppedError``, ``ConfigChangeError``,
     ``WalCorruptionError``, ``StorageClosedError``.
-  - **Advanced Sans-I/O Core**: ``RaftCore``, ``RaftEvent``, ``RaftEffect``,
-    all ``*Event`` / ``*Effect`` / ``*Request`` / ``*Response`` dataclasses,
+  - **Advanced Sans-I/O Core**: ``RaftCore`` (pure state machine with no I/O), ``RaftEvent``,
+    ``RaftEffect``, all ``*Event`` / ``*Effect`` / ``*Request`` / ``*Response`` dataclasses,
     ``encode_voters``, and ``decode_voters``.
 """
 

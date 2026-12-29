@@ -1,4 +1,24 @@
-"""Comprehensive regression & fault-injection tests for Round 1 audit fixes."""
+"""Comprehensive regression & fault-injection tests for Round 1 & Round 2 audit fixes.
+
+This suite captures subtle protocol, security, storage, transport, and async
+lifecycle edge cases uncovered during deep code audits of the Raft engine:
+- Protocol & concurrency edge cases: leader step-down timer re-arming,
+  Check-Quorum grace windows for newly added servers, ReadIndex quorum
+  accounting across membership changes, 2-node leader self-removal, non-voter
+  lease/sender spoofing guards, stale PreVote isolation, and chunked
+  `InstallSnapshot` streaming under heartbeats and duplicate acks.
+- Wire codec & resource safety: recursion-depth DoS, NaN/Infinity JSON,
+  out-of-range integers, and duplicate/empty voter lists.
+- Storage hardening: cross-format WAL collision detection (`FileWalStorage` vs
+  `SegmentedWalStorage`), `StorageClosedError`, stale `.tmp` file sweeps,
+  zeroed-tail vs mid-file-zero corruption, and `max_record_bytes` OOM guards.
+- Transport hardening: TCP/UDP parameter validation, idempotent start/stop,
+  oversize frame drops, stalled TCP write timeouts, UDP zero-chunk rejection,
+  deterministic clock TTL expiry, and handler exception resilience.
+- `RaftNode` lifecycle & invariants: eager validation, `CancelledError` waiter
+  cleanup, `compact_log` error boundaries, concurrent `start()`, and
+  effect-ordering checks in `RaftInvariantMonitor`.
+"""
 
 from __future__ import annotations
 
@@ -71,7 +91,12 @@ def _elect_leader(
     persisted: PersistedState | None = None,
     now_ms: int = 0,
 ) -> tuple[RaftCore, int]:
-    """Drive RaftCore cleanly into LEADER role via public events, returning (core, hb_timer_gen)."""
+    """Drive RaftCore cleanly into LEADER role via public events, returning (core, hb_timer_gen).
+
+    Avoids poking private attributes in tests: boots the node with `StartEvent`,
+    triggers its election timeout, and feeds `RequestVoteResponse(vote_granted=True)`
+    from peers until it transitions to `Role.LEADER`.
+    """
     cfg = config if config is not None else RaftConfig(pre_vote=False)
     core = RaftCore(node_id, peers, config=cfg, persisted=persisted, rng=random.Random(1))
     s_eff = core.step(StartEvent(now_ms=now_ms))
@@ -100,7 +125,16 @@ def _elect_leader(
 
 
 def test_leader_stepdown_on_rejected_higher_term_rv_rearms_election_timer() -> None:
-    """R1-PROTO-4: Leader stepping down on stale higher-term RequestVote must arm election timer."""
+    """R1-PROTO-4: Leader stepping down on stale higher-term RequestVote must arm election timer.
+
+    Why this matters:
+    Suppose a candidate `n3` with an outdated log (index 0) sends a higher-term
+    `RequestVote(term=2)` to the current leader `n1`. Raft requires `n1` to
+    step down to FOLLOWER in term 2 AND reject the vote (because `n3`'s log is
+    stale). If `n1` forgot to emit `ResetElectionTimerEffect` on that rejected
+    vote, it would sit as a follower with no active election timer forever --
+    deadlocking the cluster if `n3` can never win an election.
+    """
     leader, _ = _elect_leader("n1", ["n2", "n3"])
     assert leader.status().last_log_index == 1  # NOOP in term 1
 
@@ -128,7 +162,17 @@ def test_leader_stepdown_on_rejected_higher_term_rv_rearms_election_timer() -> N
 
 
 def test_check_quorum_grants_grace_window_to_newly_added_server() -> None:
-    """R1-PROTO-7: Adding a server on an established leader must not trigger immediate step-down."""
+    """R1-PROTO-7: Adding a server on an established leader must not trigger immediate step-down.
+
+    Why this matters:
+    Check-Quorum steps a leader down if a majority of voters have not replied
+    within one `election_timeout_max_ms`. When a 1-node leader adds `n2` at
+    t=1000 ms, `n2` has never sent an RPC yet. If `n2`'s last-contact time were
+    initialized to 0 instead of `now_ms`, the very next heartbeat at t=1005 ms
+    would falsely declare quorum lost and depose the leader before `n2` even
+    had a chance to reply. After a full timeout window (t=1350 ms) with still
+    no reply from `n2`, Check-Quorum *must* step down as expected.
+    """
     leader, hb_id = _elect_leader(
         "n1",
         [],
@@ -158,7 +202,15 @@ def test_check_quorum_grants_grace_window_to_newly_added_server() -> None:
 
 
 def test_read_index_does_not_count_removed_leader_or_follower_toward_quorum() -> None:
-    """R1-PROTO-8: ReadIndex acks must only count current voting members after membership change."""
+    """R1-PROTO-8: ReadIndex acks must only count current voting members after membership change.
+
+    Why this matters:
+    ReadIndex confirms leadership by collecting heartbeat acks from a quorum of
+    voters. If a leader starts a ReadIndex round while voters are `{n1, n2, n3}`
+    and then initiates self-removal (`voters = {n2, n3}`, quorum = 2), `n1` is
+    no longer a voter. Counting `n1`'s implicit self-ack plus `n2` as 2-of-2
+    would allow a stale read before `{n2, n3}` actually confirmed leadership!
+    """
     leader, _ = _elect_leader("n1", ["n2", "n3"])
     # Commit initial NOOP (index 1).
     leader.step(
@@ -208,7 +260,16 @@ def test_read_index_does_not_count_removed_leader_or_follower_toward_quorum() ->
 
 
 def test_two_node_leader_self_removal_replicates_subsequent_proposals_and_reads() -> None:
-    """R1-PROTO-9: In {n1, n2} -> {n2}, quorum()==1 must not skip replicating to n2."""
+    """R1-PROTO-9: In {n1, n2} -> {n2}, quorum()==1 must not skip replicating to n2.
+
+    Why this matters:
+    In a normal 1-node cluster `{n1}`, `quorum() == 1` means the leader can
+    commit locally without sending `AppendEntries` to any peer. During leader
+    self-removal from `{n1, n2}` to `{n2}`, `quorum()` is ALSO 1, yet `n1` is
+    NOT in the voter set -- `n2` is! A naive `if quorum == 1: commit locally`
+    shortcut would skip replicating to `n2` and commit entries that the sole
+    surviving voter `n2` never received.
+    """
     leader, _ = _elect_leader(
         "n1",
         ["n2"],
@@ -236,7 +297,17 @@ def test_two_node_leader_self_removal_replicates_subsequent_proposals_and_reads(
 
 
 def test_non_voter_lease_guard_and_sender_validation() -> None:
-    """R1-PROTO-10 & R1-SEC-8: Guard non-voter RequestVote lease, replies, and sender identity."""
+    """R1-PROTO-10 & R1-SEC-8: Guard non-voter RequestVote lease, replies, and sender identity.
+
+    Why this matters:
+    A decommissioned node that was removed from the cluster still knows peer
+    addresses and will keep timing out and bumping its term (`term=99`).
+    Without the Raft section 6 leader-lease guard and voter-membership checks,
+    one removed or rogue node could repeatedly disrupt a healthy cluster by
+    forcing the leader to step down. Likewise, an RPC whose transport `sender`
+    does not match `candidate_id` or `leader_id` indicates spoofing/corruption
+    and must be dropped before touching term state.
+    """
     leader, _ = _elect_leader("n1", ["n2", "n3"])
 
     # 1. Removed / unknown non-voter sends real higher-term RequestVote while leader is active.
@@ -299,7 +370,17 @@ def test_non_voter_lease_guard_and_sender_validation() -> None:
 
 
 def test_stale_prevote_reply_from_earlier_term_ignored_and_never_bumps_term() -> None:
-    """R1-PROTO-11 & R1-COMMENTS-7: Stale PreVote grants from old terms cannot trigger elections."""
+    """R1-PROTO-11 & R1-COMMENTS-7: Stale PreVote grants from old terms cannot trigger elections.
+
+    Why this matters:
+    PreVote probes `current_term + 1` without incrementing the node's own term.
+    Two subtle bugs can break it:
+    1. A delayed PreVote grant from an earlier round (`term=2`) arriving during
+       a newer round (`probing term=3`) could falsely count toward quorum.
+    2. A higher-term PreVote *rejection* (`term=9`) must NEVER bump the node's
+       `current_term` or emit a `PersistEffect`, because the entire point of
+       PreVote is that partitioned nodes do not inflate cluster terms.
+    """
     core = RaftCore("n1", ["n2", "n3"], config=RaftConfig(pre_vote=True), rng=random.Random(1))
     s_eff = core.step(StartEvent(now_ms=0))
     t1 = next(e.timer_generation for e in s_eff if isinstance(e, ResetElectionTimerEffect))
@@ -364,7 +445,17 @@ def test_stale_prevote_reply_from_earlier_term_ignored_and_never_bumps_term() ->
 
 
 def test_chunked_leader_install_snapshot_and_bounded_append_entries() -> None:
-    """R1-PROTO-12 & R1-SEC-5: Leader streams multi-chunk InstallSnapshot and caps AppendEntries."""
+    """R1-PROTO-12 & R1-SEC-5: Leader streams multi-chunk InstallSnapshot and caps AppendEntries.
+
+    Why this matters:
+    Production snapshots can be megabytes and catching-up logs can hold
+    thousands of entries. Sending an entire log or snapshot in one gigantic RPC
+    can blow past TCP/UDP frame limits or OOM the receiver. This test verifies:
+    1. `AppendEntries` is capped at `max_entries_per_rpc=2`.
+    2. An 80-byte snapshot streams to lagging peer `n3` in 3 chunks of <=32B.
+    3. A follower rejects an incoming snapshot exceeding `max_snapshot_bytes`
+       cleanly instead of buffering unbounded memory.
+    """
     cfg = RaftConfig(
         pre_vote=False,
         snapshot_chunk_bytes=32,
@@ -465,7 +556,15 @@ def test_chunked_leader_install_snapshot_and_bounded_append_entries() -> None:
 
 
 def test_codec_rejects_recursion_negative_ints_nan_duplicate_voters_and_bad_encode() -> None:
-    """R1-SEC-4 / R1-SEC-13 / R1-API-11: Wire codec hardening."""
+    """R1-SEC-4 / R1-SEC-13 / R1-API-11: Wire codec hardening against hostile/malformed inputs.
+
+    Why this matters:
+    Wire codecs sit directly on the network boundary. Python's `json.loads`
+    allows non-standard `NaN`/`Infinity`, arbitrary-precision integers (e.g.
+    `2**80`), and raises `RecursionError` on deeply nested brackets. The codec
+    must normalize all of these into clean `ValueError` rejections and reject
+    duplicate or empty voter IDs inside `InstallSnapshotRequest`.
+    """
     with pytest.raises(TypeError, match="Unsupported RPC"):
         encode_rpc("n1", "not-an-rpc")  # type: ignore[arg-type]
 
@@ -514,7 +613,19 @@ def test_codec_rejects_recursion_negative_ints_nan_duplicate_voters_and_bad_enco
 async def test_storage_cross_format_detection_closed_error_tmp_sweep_and_context_manager(
     tmp_path: Path,
 ) -> None:
-    """R1-API-4, 5, 9 & R1-SEC-10, 14: WAL format collision, StorageClosedError, .tmp sweep."""
+    """R1-API-4, 5, 9 & R1-SEC-10, 14: WAL format collision, StorageClosedError, .tmp sweep.
+
+    Why this matters:
+    Accidental operator misconfiguration (opening a `FileWalStorage` directory
+    with `SegmentedWalStorage` or vice versa) could silently look like an empty
+    log and wipe a node's term/history if format collision detection didn't
+    raise `WalCorruptionError`. Also verifies:
+    - `async with` closes storage and raises `StorageClosedError` afterward.
+    - Stale `.tmp` files and zeroed pre-allocated tails recover cleanly.
+    - Calling `persist()` before `load()` on a non-empty segmented dir fails
+      loudly instead of clobbering existing segments.
+    - `max_record_bytes` rejects corrupt oversized length headers before OOM.
+    """
     # 1. Context manager + StorageClosedError (subclass of both RaftError & RuntimeError).
     file_dir = tmp_path / "file_wal"
     async with FileWalStorage(file_dir, fsync=False) as wal:
@@ -574,7 +685,15 @@ async def test_storage_cross_format_detection_closed_error_tmp_sweep_and_context
 
 
 async def test_tcp_transport_validation_idempotency_oversize_and_peer_lifecycle() -> None:
-    """R1-API-3, 10 & R1-SEC-6, 12: TCP param validation, idempotent start/stop, peer removal."""
+    """R1-API-3, 10 & R1-SEC-6, 12: TCP param validation, idempotent start/stop, peer removal.
+
+    Why this matters:
+    Verifies defensive boundaries on `AsyncioTcpTransport`: bad constructor
+    bounds fail fast, calling `start()` twice does not rebind the listening
+    port, outbound frames larger than `max_frame_bytes` are dropped locally
+    without stalling the peer connection, `remove_peer_addr()` tears down the
+    removed peer's sender task and queue, and `bound_port` fails after `stop()`.
+    """
     with pytest.raises(ValueError, match="max_queue_size"):
         AsyncioTcpTransport("n1", "127.0.0.1", 0, {}, max_queue_size=0)
     with pytest.raises(ValueError, match="max_frame_bytes"):
@@ -619,7 +738,18 @@ async def test_tcp_transport_validation_idempotency_oversize_and_peer_lifecycle(
 
 
 async def test_udp_transport_clock_ttl_expiry_zero_chunk_guard_and_handler_resilience() -> None:
-    """R1-SEC-7 / R1-PROTO-13 / R1-MAINT-9: UDP zero-chunk rejection, TTL expiry, handler errors."""
+    """R1-SEC-7 / R1-PROTO-13 / R1-MAINT-9: UDP zero-chunk rejection, TTL expiry, handler errors.
+
+    Why this matters:
+    Exercises three subtle UDP edge cases using an injectable `fake_clock`:
+    1. A multi-part datagram carrying 0 payload bytes is rejected immediately
+       (prevents empty-chunk reassembly table pollution).
+    2. When a partial message with `msg_id=777` expires past `reassembly_timeout_s`,
+       a later fragment reusing `msg_id=777` must replace the stale entry rather
+       than splicing old and new bytes together.
+    3. An exception thrown by the RPC handler must be caught and logged without
+       killing the background UDP dispatch loop for subsequent messages.
+    """
     now_t = [100.0]
 
     def fake_clock() -> float:
@@ -690,7 +820,16 @@ async def test_udp_transport_clock_ttl_expiry_zero_chunk_guard_and_handler_resil
 
 
 async def test_raft_node_eager_validation_cancellation_cleanup_and_context_manager() -> None:
-    """R1-API-4, 6, 8, 12 & R1-PROTO-14: Eager validation, CancelledError cleanup, __version__."""
+    """R1-API-4, 6, 8, 12 & R1-PROTO-14: Eager validation, CancelledError cleanup, __version__.
+
+    Why this matters:
+    Invalid cluster configurations (empty `node_id`, self listed in `peers`, or
+    duplicate peers) would cause subtle quorum miscalculations if not rejected
+    in `RaftNode.__init__`. Also verifies that when an application cancels an
+    in-flight `submit()` or `read_barrier()` task, `RaftNode` removes its
+    waiter entry from `_proposal_waiters` / `_barrier_waiters` so canceled
+    requests never leak memory on long-running leaders.
+    """
     assert isinstance(__version__, str) and __version__
 
     class _NoopSM:
@@ -772,7 +911,19 @@ async def test_raft_node_eager_validation_cancellation_cleanup_and_context_manag
 
 
 def test_invariant_monitor_and_des_submit_batch() -> None:
-    """R1-MAINT-10: InvariantMonitor checks InstallSnapshot & apply ordering; DES submit_batch."""
+    """R1-MAINT-10: InvariantMonitor checks InstallSnapshot & apply ordering; DES submit_batch.
+
+    Why this matters:
+    Verifies two extra effect-ordering invariants enforced by
+    `RaftInvariantMonitor`:
+    1. A snapshot must be persisted to disk (`PersistEffect`) BEFORE installing
+       it into the state machine (`InstallSnapshotEffect`).
+    2. Committed entries must be applied to the state machine
+       (`ApplyEntriesEffect`) BEFORE notifying waiting client futures
+       (`ProposalCommittedEffect` or `ConfigChangeCommittedEffect`), otherwise
+       a client reading right after `submit()` returns could see pre-apply state.
+    Also smoke-tests the DES `submit_batch()` helper.
+    """
     monitor = RaftInvariantMonitor()
     snap = Snapshot(1, 1, b"s")
     with pytest.raises(InvariantViolation, match="Persist-before-send"):
@@ -813,7 +964,17 @@ def test_invariant_monitor_and_des_submit_batch() -> None:
 
 
 def test_chunked_snapshot_survives_heartbeats_duplicate_acks_and_rejections() -> None:
-    """Item #1: Heartbeats don't reset chunk offset to 0; duplicate/rejected replies stay safe."""
+    """Item #1: Heartbeats don't reset chunk offset to 0; duplicate/rejected replies stay safe.
+
+    Why this matters:
+    Streaming a multi-chunk `InstallSnapshot` across a real network competes
+    with periodic heartbeats, new client proposals, and duplicate/delayed RPC
+    acks. If a heartbeat reset the peer's transfer offset back to 0, large
+    snapshots would livelock forever. If a duplicate ack advanced the offset
+    twice, chunks would be skipped and corrupt the snapshot. This test steps
+    through all 3 chunks (0 -> 32 -> 64 -> 80) while injecting a proposal, a
+    heartbeat retry, and duplicate acks/chunks in the middle.
+    """
     cfg = RaftConfig(pre_vote=False, snapshot_chunk_bytes=32, check_quorum=False)
     leader, hb_id = _elect_leader("n1", ["n2"], config=cfg)
     for i in range(1, 4):
@@ -928,7 +1089,19 @@ def test_chunked_snapshot_survives_heartbeats_duplicate_acks_and_rejections() ->
 
 
 def test_refuse_truncating_committed_entries_and_read_index_2_to_1_shrink() -> None:
-    """Item #5: Refuse truncating committed entries; 2->1 shrink completes waiting ReadIndex."""
+    """Item #5: Refuse truncating committed entries; 2->1 shrink completes waiting ReadIndex.
+
+    Why this matters:
+    Covers two defensive edge cases:
+    1. Even if a broken/forged peer sends a higher-term `AppendEntries`
+       claiming a conflicting entry at an index <= `commit_index`, a follower
+       must NEVER truncate an already-committed entry (defense-in-depth for
+       State Machine Safety).
+    2. When a 2-node cluster `{n1, n2}` has a ReadIndex barrier waiting for
+       `n2`'s heartbeat ack and then shrinks to `{n1}`, `n1` alone is now a
+       quorum of 1, so the waiting ReadIndex must unblock immediately instead
+       of hanging forever waiting for removed peer `n2`.
+    """
     # 1. Committed entry must never be truncated by a corrupt/forged higher-term AppendEntries.
     follower = RaftCore("n2", ["n1", "n3"], config=RaftConfig(pre_vote=False))
     follower.step(StartEvent(now_ms=0))
@@ -983,7 +1156,18 @@ def test_refuse_truncating_committed_entries_and_read_index_2_to_1_shrink() -> N
 
 
 async def test_manual_compact_log_error_boundaries_and_concurrent_start_stop() -> None:
-    """Item #3 & #5: compact_log SM error survives, persist error trips fatal; start/stop lock."""
+    """Item #3 & #5: compact_log SM error survives, persist error trips fatal; start/stop lock.
+
+    Why this matters:
+    Distinguishes recoverable application errors from unrecoverable durability
+    errors during `compact_log()`:
+    - If `state_machine.snapshot()` raises *before* `RaftCore.step()` mutates
+      log state, the Raft actor is still 100% consistent and must keep running.
+    - If `storage.persist(snapshot=...)` fails *after* `RaftCore.step()` already
+      compacted its in-memory log, disk and memory have diverged, so the actor
+      must trip its fatal error boundary and stop cleanly.
+    Also verifies concurrent `start()` calls serialize cleanly via the lifecycle lock.
+    """
 
     class _ToggleSM:
         def __init__(self) -> None:
@@ -1087,7 +1271,16 @@ async def test_manual_compact_log_error_boundaries_and_concurrent_start_stop() -
 
 
 async def test_wal_fresh_dir_multi_persist_and_mid_file_zero_corruption(tmp_path: Path) -> None:
-    """Item #4: Fresh-dir multi-persist works without load(); mid-file zeroing raises error."""
+    """Item #4: Fresh-dir multi-persist works without load(); mid-file zeroing raises error.
+
+    Why this matters:
+    1. On a brand-new empty directory, callers should be able to call `persist()`
+       multiple times (including a snapshot) without having called `load()` first.
+    2. While trailing zero bytes at EOF can happen from filesystem preallocation
+       during a crash, a zeroed header *in the middle* of a WAL followed by
+       non-zero bytes indicates serious disk corruption and must raise
+       `WalCorruptionError` rather than silently truncating valid later records.
+    """
     # Fresh FileWalStorage & SegmentedWalStorage allow multiple persists without prior load().
     async with FileWalStorage(tmp_path / "fresh_file", fsync=False) as fw:
         await fw.persist(
@@ -1120,7 +1313,15 @@ async def test_wal_fresh_dir_multi_persist_and_mid_file_zero_corruption(tmp_path
 
 
 async def test_tcp_stalled_write_timeout_aborts_without_hanging_stop() -> None:
-    """Item #2: Stalled TCP peer triggers write_timeout_s and aborts cleanly without hanging."""
+    """Item #2: Stalled TCP peer triggers write_timeout_s and aborts cleanly without hanging.
+
+    Why this matters:
+    If a peer's process freezes (e.g., SIGSTOP or dead network middlebox) with
+    a full TCP receive window, `writer.drain()` could block indefinitely and
+    hang `transport.stop()` during node shutdown. Bound `write_timeout_s` plus
+    clean task cancellation guarantees `stop()` finishes promptly even against
+    a socket that accepts connections and never reads a single byte.
+    """
     # Bind a raw socket that accepts a connection and never reads (fills receive window).
     srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

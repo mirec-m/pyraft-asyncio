@@ -1,4 +1,22 @@
-"""Unit, negative, and Hypothesis property/fuzz tests for KV commands and codec."""
+"""Unit, negative, and Hypothesis property/fuzz tests for KV commands and codec.
+
+Why test command encoding/decoding so thoroughly?
+-------------------------------------------------
+In a Raft cluster, every client write is serialized to raw `bytes`, stored in
+every node's write-ahead log (WAL), sent over TCP to followers, and decoded by
+every replica's `KVStateMachine`. A subtle codec bug -- such as accepting `True`
+where an `int` is expected (`isinstance(True, int)` is True in Python!), losing
+binary bytes in UTF-8/base64, or crashing with an unhandled exception on corrupt
+bytes -- can either corrupt replicated state or crash the entire cluster.
+
+This suite combines:
+- **Boundary unit tests**: exact max UTF-8 key size and max binary value size.
+- **Negative validation & codec tests**: malformed JSON, extra/missing fields,
+  booleans disguised as ints, invalid base64, and oversized values.
+- **Hypothesis property & fuzz tests**: auto-generated valid commands/results
+  must round-trip losslessly, and arbitrary random byte strings must never raise
+  anything other than `CodecError`.
+"""
 
 from __future__ import annotations
 
@@ -35,6 +53,8 @@ from kv_app.commands import (
 from kv_app.errors import CodecError, InvalidKeyError, InvalidValueError
 
 # --- Strategies ---
+# Hypothesis generators that build random valid inputs respecting all KV limits
+# (UTF-8 key byte budget, arbitrary binary values, positive seq/version numbers).
 
 valid_keys = st.text(
     alphabet=st.characters(blacklist_categories=["Cs"], blacklist_characters="\x00"),
@@ -75,6 +95,7 @@ valid_commands: st.SearchStrategy[KVCommand] = st.one_of(
 
 @st.composite
 def valid_stale_results(draw: st.DrawFn) -> StaleRequestResult:
+    """Generate a valid StaleRequestResult where last_applied_seq >= seq_num."""
     client_id = draw(valid_client_ids)
     seq_num = draw(valid_seq_nums)
     last_applied_seq = draw(st.integers(min_value=seq_num, max_value=seq_num + 1_000))
@@ -104,6 +125,7 @@ valid_results: st.SearchStrategy[KVResult] = st.one_of(
 
 
 def _json_bytes(obj: Any) -> bytes:
+    """Serialize a Python dict/list to UTF-8 JSON bytes for negative codec test cases."""
     return json.dumps(obj).encode("utf-8")
 
 
@@ -111,6 +133,7 @@ def _json_bytes(obj: Any) -> bytes:
 
 
 def test_command_round_trips_edge_boundaries() -> None:
+    """Verify exact byte-limit keys/values and all command variants encode and decode losslessly."""
     max_utf8_key = "é" * (MAX_KEY_BYTES // 2)  # 2 bytes per char -> exact limit
     assert len(max_utf8_key.encode("utf-8")) == MAX_KEY_BYTES
     max_val = b"\x00\xff" * (MAX_VALUE_BYTES // 2)
@@ -130,6 +153,7 @@ def test_command_round_trips_edge_boundaries() -> None:
 
 
 def test_result_round_trips_all_variants() -> None:
+    """Verify every KVResult variant (with and without previous values) round-trips cleanly."""
     vv = VersionedValue(value=b"\xde\xad\xbe\xef", version=7)
     results: list[KVResult] = [
         PutResult(previous=None, version=1),
@@ -159,12 +183,14 @@ def test_result_round_trips_all_variants() -> None:
     ],
 )
 def test_validate_key_rejects_invalid(bad_key: Any) -> None:
+    """Ensure empty, NUL-containing, over-byte-limit, surrogate, and non-str keys are rejected."""
     with pytest.raises(InvalidKeyError):
         validate_key(bad_key)
 
 
 @pytest.mark.parametrize("bad_val", [b"x" * (MAX_VALUE_BYTES + 1), "not-bytes", 123, None])
 def test_validate_value_rejects_invalid(bad_val: Any) -> None:
+    """Ensure oversized binary payloads and non-bytes values are rejected up front."""
     with pytest.raises(InvalidValueError):
         validate_value(bad_val)
 
@@ -174,12 +200,14 @@ def test_validate_value_rejects_invalid(bad_val: Any) -> None:
     [("", 1), (123, 1), ("c1", 0), ("c1", -5), ("c1", True), ("c1", False), ("c1", "1")],
 )
 def test_validate_session_rejects_invalid(client_id: Any, seq_num: Any) -> None:
+    """Ensure session IDs are non-empty strings and seq_nums are positive ints (not bools)."""
     with pytest.raises(ValueError):
         validate_session(client_id, seq_num)
 
 
 @pytest.mark.parametrize("bad_ver", [0, -1, True, False, "1", 1.5])
 def test_validate_versions_reject_invalid(bad_ver: Any) -> None:
+    """Ensure versions reject zero, negatives, floats, strings, and Python bools."""
     with pytest.raises(ValueError):
         validate_expected_version(bad_ver)
     with pytest.raises(ValueError):
@@ -187,6 +215,7 @@ def test_validate_versions_reject_invalid(bad_ver: Any) -> None:
 
 
 def test_stale_request_result_rejects_inverted_seq() -> None:
+    """A request can only be stale if the server has already applied a seq_num >= it."""
     with pytest.raises(ValueError):
         StaleRequestResult(client_id="c1", seq_num=5, last_applied_seq=4)
 
@@ -231,6 +260,7 @@ def test_stale_request_result_rejects_inverted_seq() -> None:
     ],
 )
 def test_decode_command_rejects_malformed(bad_payload: Any) -> None:
+    """Ensure corrupt, unknown-op, extra-field, or wrong-typed command bytes raise CodecError."""
     with pytest.raises(CodecError):
         decode_command(bad_payload)
 
@@ -252,11 +282,13 @@ def test_decode_command_rejects_malformed(bad_payload: Any) -> None:
     ],
 )
 def test_decode_result_rejects_malformed(bad_payload: Any) -> None:
+    """Ensure corrupt or type-confused encoded result payloads raise CodecError."""
     with pytest.raises(CodecError):
         decode_result(bad_payload)
 
 
 def test_decode_result_rejects_oversized_value() -> None:
+    """Verify result decoding enforces MAX_VALUE_BYTES even after base64 decoding."""
     import base64
 
     oversized_b64 = base64.b64encode(b"a" * (MAX_VALUE_BYTES + 1)).decode("ascii")
@@ -272,16 +304,19 @@ def test_decode_result_rejects_oversized_value() -> None:
 
 @given(valid_commands)
 def test_hypothesis_command_round_trip(cmd: KVCommand) -> None:
+    """Property: decode_command(encode_command(cmd)) == cmd for all valid KVCommands."""
     assert decode_command(encode_command(cmd)) == cmd
 
 
 @given(valid_results)
 def test_hypothesis_result_round_trip(res: KVResult) -> None:
+    """Property: decode_result(encode_result(res)) == res for all valid KVResults."""
     assert decode_result(encode_result(res)) == res
 
 
 @given(st.binary(max_size=256))
 def test_hypothesis_fuzz_decode_command(raw: bytes) -> None:
+    """Fuzz: arbitrary bytes must either raise CodecError or decode to a valid KVCommand."""
     try:
         decoded = decode_command(raw)
     except CodecError:
@@ -291,6 +326,7 @@ def test_hypothesis_fuzz_decode_command(raw: bytes) -> None:
 
 @given(st.binary(max_size=256))
 def test_hypothesis_fuzz_decode_result(raw: bytes) -> None:
+    """Fuzz: arbitrary bytes must either raise CodecError or decode to a valid KVResult."""
     try:
         decoded = decode_result(raw)
     except CodecError:
