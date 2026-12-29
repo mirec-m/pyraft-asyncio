@@ -17,6 +17,7 @@ This suite tests:
 from __future__ import annotations
 
 import asyncio
+import random
 import socket
 import struct
 import zlib
@@ -39,6 +40,7 @@ from raft import (
     Role,
     RpcMessage,
 )
+from raft.transport import encode_rpc
 
 
 def test_udp_transport_validation_and_bound_port_before_start() -> None:
@@ -123,6 +125,82 @@ async def test_udp_roundtrip_and_large_message_fragmentation() -> None:
     finally:
         await t1.stop()
         await t2.stop()
+
+
+async def test_udp_reassembles_out_of_order_and_duplicate_fragments() -> None:
+    """Verify UDP reassembles a multi-fragment snapshot when packets arrive shuffled/duplicated.
+
+    Why this matters:
+    Over real networks, UDP datagrams from a single large `InstallSnapshotRequest`
+    can arrive in any order (e.g., part 19 before part 0) and routers can duplicate
+    individual packets. Because `AsyncioUdpTransport` indexes fragments by `part_idx`
+    and stitches them in strict `0..total_parts-1` order, out-of-order and duplicate
+    fragments must reconstruct the exact snapshot bit-for-bit without leaking reassembly
+    buffer entries.
+    """
+    t_recv = AsyncioUdpTransport("n2", "127.0.0.1", 0, {}, max_datagram_bytes=512)
+    received: list[tuple[NodeId, RpcMessage]] = []
+    got_snap = asyncio.Event()
+
+    async def on_rpc(sender: NodeId, msg: RpcMessage) -> None:
+        received.append((sender, msg))
+        got_snap.set()
+
+    t_recv.set_handler(on_rpc)
+    await t_recv.start()
+    raw_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        dest = ("127.0.0.1", t_recv.bound_port)
+
+        # Build a realistic ~10 KB snapshot RPC (~14 KB JSON/base64 -> ~28 UDP fragments).
+        snap_req = InstallSnapshotRequest(
+            term=4,
+            leader_id="n1",
+            last_included_index=250,
+            last_included_term=4,
+            offset=0,
+            data=bytes((i * 13 + 7) % 256 for i in range(10_240)),
+            done=True,
+            voters=("n1", "n2", "n3"),
+        )
+        payload = encode_rpc("n1", snap_req)
+        chunk_size = 512 - 14  # max_datagram_bytes - 14-byte "RU" header
+        total_parts = (len(payload) + chunk_size - 1) // chunk_size
+        assert total_parts >= 10
+
+        msg_id = 424242
+        packets: list[bytes] = []
+        for part_idx in range(total_parts):
+            chunk = payload[part_idx * chunk_size : (part_idx + 1) * chunk_size]
+            header = struct.pack(">2sIHHI", b"RU", msg_id, part_idx, total_parts, zlib.crc32(chunk))
+            packets.append(header + chunk)
+
+        # Shuffle all fragments out of order and hold back one fragment (`final_pkt`) until
+        # the end while interleaving duplicates of already-seen fragments before it. That way
+        # we verify out-of-order reassembly, in-flight duplicate deduplication, and zero
+        # leftover reassembly entries after completion.
+        rng = random.Random(7)
+        shuffled = list(packets)
+        rng.shuffle(shuffled)
+        assert shuffled != packets  # Confirm fragments are genuinely out of order.
+        final_pkt = shuffled.pop()
+        to_send = [
+            shuffled[-1],  # Early duplicate of a non-final fragment.
+            *shuffled,
+            shuffled[0],  # Duplicate while reassembly is still in progress.
+            shuffled[len(shuffled) // 2],  # Another in-flight duplicate.
+            final_pkt,  # Final missing fragment completes the message!
+        ]
+
+        for pkt in to_send:
+            raw_sock.sendto(pkt, dest)
+
+        await asyncio.wait_for(got_snap.wait(), timeout=2.0)
+        assert received == [("n1", snap_req)]
+        assert t_recv.inflight_reassemblies == 0
+    finally:
+        raw_sock.close()
+        await t_recv.stop()
 
 
 async def test_udp_drops_corrupt_packets_and_evicts_stale_fragments() -> None:

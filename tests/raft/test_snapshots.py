@@ -52,7 +52,7 @@ from raft import (
 )
 from raft.transport import decode_rpc, encode_rpc
 from raft.types import AppendEntriesRequest, AppendEntriesResponse, EntryKind
-from tests.harness.des import SimulatedCluster
+from tests.harness.des import NetworkConfig, SimulatedCluster
 
 
 def _cmd(index: int, term: int, payload: bytes) -> LogEntry:
@@ -853,3 +853,342 @@ async def test_figure_13_rule_7_truncates_conflicting_suffix_on_disk(tmp_path: P
             assert restarted.status().last_log_term == 3
         finally:
             await storage2.close()
+
+
+# --- 6. Out-of-Order & Duplicate Snapshot Chunks (Raft Stop-and-Wait & Hostile Networks) ---
+
+
+def test_install_snapshot_late_duplicate_chunk_zero_and_mismatched_duplicate() -> None:
+    """Verify follower `_SnapshotReceiver` handles late duplicate chunk 0 and corrupt duplicates.
+
+    Scenario:
+    1. Follower receives chunk 0 (`offset=0`, 8 B) and chunk 1 (`offset=8`, 8 B).
+    2. A delayed duplicate of chunk 0 arrives *after* chunk 1 (common on UDP or heartbeat retries).
+       The receiver must treat it as idempotent and keep its 16-byte progress (`next_offset=16`)
+       rather than wiping the buffer back to 8 bytes.
+    3. A corrupted/mismatched duplicate of chunk 1 (`offset=8`, different bytes) arrives.
+       The receiver must reject it (`next_offset=None`) instead of silently overwriting or ignoring.
+    4. Final chunk 2 (`offset=16`, `done=True`) arrives and completes the exact 24-byte snapshot.
+
+    Why it matters: Prevents silent snapshot corruption and livelock when delayed duplicates of
+    earlier chunks arrive out of order during a multi-chunk transfer.
+    """
+    follower = RaftCore("n2", ["n1", "n3"])
+    c0, c1, c2 = b"AAAAAAAA", b"BBBBBBBB", b"CCCCCCCC"
+
+    # Receive chunk 0 and chunk 1 sequentially -> 16 bytes buffered.
+    eff0 = follower.step(
+        RpcReceivedEvent(
+            now_ms=10,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=2,
+                leader_id="n1",
+                last_included_index=10,
+                last_included_term=2,
+                offset=0,
+                data=c0,
+                done=False,
+                voters=("n1", "n2", "n3"),
+            ),
+        )
+    )
+    resp0 = next(e.message for e in eff0 if isinstance(e, SendRpcEffect))
+    assert resp0 == InstallSnapshotResponse(term=2, last_included_index=0, next_offset=8)
+
+    eff1 = follower.step(
+        RpcReceivedEvent(
+            now_ms=20,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=2,
+                leader_id="n1",
+                last_included_index=10,
+                last_included_term=2,
+                offset=8,
+                data=c1,
+                done=False,
+                voters=("n1", "n2", "n3"),
+            ),
+        )
+    )
+    resp1 = next(e.message for e in eff1 if isinstance(e, SendRpcEffect))
+    assert resp1 == InstallSnapshotResponse(term=2, last_included_index=0, next_offset=16)
+
+    # Late duplicate of chunk 0 after chunk 1 -> must preserve 16B progress (next_offset=16).
+    eff_dup0 = follower.step(
+        RpcReceivedEvent(
+            now_ms=25,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=2,
+                leader_id="n1",
+                last_included_index=10,
+                last_included_term=2,
+                offset=0,
+                data=c0,
+                done=False,
+                voters=("n1", "n2", "n3"),
+            ),
+        )
+    )
+    resp_dup0 = next(e.message for e in eff_dup0 if isinstance(e, SendRpcEffect))
+    assert resp_dup0 == InstallSnapshotResponse(term=2, last_included_index=0, next_offset=16)
+
+    # Mismatched/corrupted duplicate at offset=8 -> must be rejected (next_offset=None).
+    eff_bad_dup = follower.step(
+        RpcReceivedEvent(
+            now_ms=28,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=2,
+                leader_id="n1",
+                last_included_index=10,
+                last_included_term=2,
+                offset=8,
+                data=b"XXXXXXXX",
+                done=False,
+                voters=("n1", "n2", "n3"),
+            ),
+        )
+    )
+    resp_bad_dup = next(e.message for e in eff_bad_dup if isinstance(e, SendRpcEffect))
+    assert resp_bad_dup == InstallSnapshotResponse(term=2, last_included_index=0, next_offset=None)
+
+    # Final chunk 2 arrives -> follower installs the exact intact 24-byte snapshot.
+    eff2 = follower.step(
+        RpcReceivedEvent(
+            now_ms=30,
+            sender="n1",
+            message=InstallSnapshotRequest(
+                term=2,
+                leader_id="n1",
+                last_included_index=10,
+                last_included_term=2,
+                offset=16,
+                data=c2,
+                done=True,
+                voters=("n1", "n2", "n3"),
+            ),
+        )
+    )
+    assert any(
+        isinstance(e, InstallSnapshotEffect) and e.snapshot.data == c0 + c1 + c2 for e in eff2
+    )
+    resp2 = next(e.message for e in eff2 if isinstance(e, SendRpcEffect))
+    assert resp2 == InstallSnapshotResponse(term=2, last_included_index=10)
+
+
+def test_install_snapshot_out_of_order_gap_triggers_clean_leader_restart() -> None:
+    """Verify an ahead-of-order chunk gap is rejected and the leader cleanly recovers on heartbeat.
+
+    Scenario:
+    1. Leader (`n1`) compacts a 24-byte snapshot with `snapshot_chunk_bytes=8` (3 chunks) and
+       streams chunk 0 (`offset=0`) to a lagging follower (`n2`).
+    2. Follower buffers chunk 0 (`next_offset=8`), and leader sends chunk 1 (`offset=8`).
+    3. Suppose chunk 2 (`offset=16`, `done=True`) arrives at the follower *ahead* of chunk 1.
+       The follower rejects the gap (`last_included_index=0, next_offset=None`) without installing.
+    4. Leader receives the rejection, clears `snapshot_in_flight["n2"]`, and on the next heartbeat
+       restarts from `offset=0` (follower matches it idempotently and replies `next_offset=8`),
+       then finishes chunk 1 and chunk 2 cleanly.
+
+    Why it matters: Proves the stop-and-wait leader/follower handshake recovers cleanly from
+    out-of-order gaps without installing truncated bytes or stalling permanently.
+    """
+    from raft import (
+        ClientProposalEvent,
+        ElectionTimeoutEvent,
+        HeartbeatTimeoutEvent,
+        RequestVoteResponse,
+        ResetElectionTimerEffect,
+        ResetHeartbeatTimerEffect,
+        StartEvent,
+    )
+
+    cfg = RaftConfig(pre_vote=False, snapshot_chunk_bytes=8, append_noop_on_election=False)
+    leader = RaftCore("n1", ["n2", "n3"], config=cfg)
+    follower = RaftCore("n2", ["n1", "n3"], config=cfg)
+
+    # Elect n1 in term 1 with n3's vote while n2 lags behind at index 0.
+    start_eff = leader.step(StartEvent(now_ms=0))
+    el_gen = next(e.timer_generation for e in start_eff if isinstance(e, ResetElectionTimerEffect))
+    leader.step(ElectionTimeoutEvent(now_ms=200, timer_generation=el_gen))
+    win_eff = leader.step(
+        RpcReceivedEvent(
+            now_ms=205,
+            sender="n3",
+            message=RequestVoteResponse(term=1, vote_granted=True, pre_vote=False),
+        )
+    )
+    hb_gen = next(e.timer_generation for e in win_eff if isinstance(e, ResetHeartbeatTimerEffect))
+    assert leader.role is Role.LEADER
+
+    # Commit entry 1 via n3 and take a 24-byte (3-chunk) snapshot on the leader.
+    leader.step(ClientProposalEvent(now_ms=210, proposal_id=1, command=b"x"))
+    leader.step(
+        RpcReceivedEvent(
+            now_ms=215,
+            sender="n3",
+            message=AppendEntriesResponse(term=1, success=True, match_index=1),
+        )
+    )
+    snap_data = b"0123456789abcdefGHIJKLMN"
+    assert len(snap_data) == 24
+    leader.step(TakeSnapshotEvent(now_ms=220, last_included_index=1, data=snap_data))
+
+    # Heartbeat triggers chunk 0 (offset=0) to lagging follower n2.
+    hb_eff = leader.step(HeartbeatTimeoutEvent(now_ms=270, timer_generation=hb_gen))
+    hb_gen = next(e.timer_generation for e in hb_eff if isinstance(e, ResetHeartbeatTimerEffect))
+    chunk0_req = next(
+        e.message
+        for e in hb_eff
+        if isinstance(e, SendRpcEffect)
+        and e.peer_id == "n2"
+        and isinstance(e.message, InstallSnapshotRequest)
+    )
+    assert chunk0_req.offset == 0 and chunk0_req.done is False
+
+    # Follower buffers chunk 0 -> replies next_offset=8 -> leader advances to chunk 1.
+    f0_eff = follower.step(RpcReceivedEvent(now_ms=275, sender="n1", message=chunk0_req))
+    resp0 = next(e.message for e in f0_eff if isinstance(e, SendRpcEffect))
+    assert resp0 == InstallSnapshotResponse(term=1, last_included_index=0, next_offset=8)
+    l1_eff = leader.step(RpcReceivedEvent(now_ms=280, sender="n2", message=resp0))
+    chunk1_req = next(
+        e.message
+        for e in l1_eff
+        if isinstance(e, SendRpcEffect)
+        and e.peer_id == "n2"
+        and isinstance(e.message, InstallSnapshotRequest)
+    )
+    assert chunk1_req.offset == 8
+
+    # Simulate an out-of-order gap: chunk 2 (offset=16, done=True) arrives before chunk 1.
+    out_of_order_chunk2 = InstallSnapshotRequest(
+        term=1,
+        leader_id="n1",
+        last_included_index=1,
+        last_included_term=1,
+        offset=16,
+        data=snap_data[16:],
+        done=True,
+        voters=("n1", "n2", "n3"),
+    )
+    f_gap_eff = follower.step(
+        RpcReceivedEvent(now_ms=285, sender="n1", message=out_of_order_chunk2)
+    )
+    assert not any(isinstance(e, InstallSnapshotEffect) for e in f_gap_eff)
+    gap_reject = next(e.message for e in f_gap_eff if isinstance(e, SendRpcEffect))
+    assert gap_reject == InstallSnapshotResponse(term=1, last_included_index=0, next_offset=None)
+
+    # Leader sees next_offset=None -> clears in-flight state; next heartbeat restarts from offset=0.
+    leader.step(RpcReceivedEvent(now_ms=290, sender="n2", message=gap_reject))
+    hb2_eff = leader.step(HeartbeatTimeoutEvent(now_ms=340, timer_generation=hb_gen))
+    restart_req = next(
+        e.message
+        for e in hb2_eff
+        if isinstance(e, SendRpcEffect)
+        and e.peer_id == "n2"
+        and isinstance(e.message, InstallSnapshotRequest)
+    )
+    assert restart_req.offset == 0
+
+    # Complete the restarted handshake: chunk 0 (idempotent) -> chunk 1 -> chunk 2 -> installed!
+    msg: InstallSnapshotRequest | InstallSnapshotResponse = restart_req
+    for t in range(345, 400, 5):
+        if isinstance(msg, InstallSnapshotRequest):
+            f_eff = follower.step(RpcReceivedEvent(now_ms=t, sender="n1", message=msg))
+            msg = next(
+                e.message
+                for e in f_eff
+                if isinstance(e, SendRpcEffect) and isinstance(e.message, InstallSnapshotResponse)
+            )
+            if any(isinstance(e, InstallSnapshotEffect) for e in f_eff):
+                break
+        else:
+            l_eff = leader.step(RpcReceivedEvent(now_ms=t, sender="n2", message=msg))
+            msg = next(
+                e.message
+                for e in l_eff
+                if isinstance(e, SendRpcEffect) and isinstance(e.message, InstallSnapshotRequest)
+            )
+
+    assert follower.snapshot is not None
+    assert follower.snapshot.data == snap_data
+    assert follower.snapshot_index == 1
+
+
+def test_des_multi_chunk_snapshot_under_reordering_duplication_and_loss() -> None:
+    """Verify multi-chunk `InstallSnapshot` converges under UDP-like drops, duplicates, and jitter.
+
+    Scenario: Partition `n3` off while the leader commits 10 entries and compacts a ~208-byte
+    snapshot with tiny `snapshot_chunk_bytes=16` (13 Raft chunks). Heal the partition under a
+    hostile network (`drop_rate=0.15`, `dup_rate=0.25`, wide 2-30 ms latency jitter causing heavy
+    reordering) and verify `n3` installs the exact snapshot bytes and catches up post-snapshot
+    entries with zero Figure 3 safety violations.
+
+    Why it matters: Proves stop-and-wait chunking + heartbeat retries + `_SnapshotReceiver`
+    idempotency work end-to-end when packets are routinely dropped, duplicated, and reordered.
+    """
+    cfg = RaftConfig(
+        election_timeout_min_ms=150,
+        election_timeout_max_ms=300,
+        heartbeat_interval_ms=40,
+        pre_vote=True,
+        snapshot_chunk_bytes=16,
+    )
+    cluster = SimulatedCluster(
+        ["n1", "n2", "n3"],
+        seed=4242,
+        raft_config=cfg,
+        network_config=NetworkConfig(min_delay_ms=2, max_delay_ms=8),
+    )
+    cluster.start_all()
+    assert cluster.run_until(lambda: cluster.single_leader() is not None, max_ms=3_000)
+    leader = cluster.single_leader()
+    assert leader is not None
+
+    # Isolate one follower while the majority commits 10 entries and compacts a 13-chunk snapshot.
+    lagged = next(n for n in ("n1", "n2", "n3") if n != leader)
+    cluster.isolate(lagged)
+
+    for i in range(10):
+        pid = cluster.submit(leader, f"cmd-{i}".encode())
+        assert cluster.run_until(lambda p=pid: p in cluster.committed_proposals, max_ms=2_000)  # type: ignore[misc]
+
+    leader_core = cluster.node(leader)
+    snap_idx = leader_core.last_applied
+    # 208 bytes / 16-byte chunks = 13 separate InstallSnapshotRequest chunks.
+    snap_payload = bytes((i * 37) % 256 for i in range(208))
+    cluster.take_snapshot(leader, last_included_index=snap_idx, data=snap_payload)
+
+    # Commit 3 more entries after the snapshot so lagged must resume AppendEntries afterwards.
+    for i in range(10, 13):
+        pid = cluster.submit(leader, f"cmd-{i}".encode())
+        assert cluster.run_until(lambda p=pid: p in cluster.committed_proposals, max_ms=2_000)  # type: ignore[misc]
+    final_idx = leader_core.last_applied
+
+    # Heal the partition under heavy UDP-like drops, duplicates, and reordering jitter!
+    cluster.network_config = NetworkConfig(
+        min_delay_ms=2,
+        max_delay_ms=30,
+        drop_rate=0.15,
+        dup_rate=0.25,
+    )
+    cluster.heal_all()
+
+    caught_up = cluster.run_until(
+        lambda: (
+            cluster.node(lagged).snapshot_index >= snap_idx
+            and cluster.node(lagged).last_applied >= final_idx
+        ),
+        max_ms=20_000,
+    )
+    assert caught_up, (
+        f"Lagged node {lagged} failed to install multi-chunk snapshot under hostile network: "
+        f"snapshot_index={cluster.node(lagged).snapshot_index}, "
+        f"last_applied={cluster.node(lagged).last_applied}"
+    )
+    lagged_snap = cluster.node(lagged).snapshot
+    assert lagged_snap is not None
+    assert lagged_snap.data == snap_payload
+    assert cluster.storage(lagged).snapshot == lagged_snap
