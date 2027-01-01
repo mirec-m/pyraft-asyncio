@@ -38,7 +38,7 @@ from kv_app.commands import (
 )
 from kv_app.errors import ClusterUnavailableError
 from kv_app.server import KVNode
-from raft.types import (
+from pyraft_asyncio.types import (
     LeadershipLostError,
     NodeId,
     NodeStoppedError,

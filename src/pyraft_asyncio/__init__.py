@@ -23,7 +23,7 @@ Public API Overview:
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 
-from raft.core import (
+from pyraft_asyncio.core import (
     ApplyEntriesEffect,
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
@@ -55,16 +55,16 @@ from raft.core import (
     decode_voters,
     encode_voters,
 )
-from raft.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
-from raft.node import RaftNode
-from raft.storage import (
+from pyraft_asyncio.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
+from pyraft_asyncio.node import RaftNode
+from pyraft_asyncio.storage import (
     FileWalStorage,
     InMemoryStorage,
     SegmentedWalStorage,
     WalCorruptionError,
 )
-from raft.transport import AsyncioTcpTransport, AsyncioUdpTransport
-from raft.types import (
+from pyraft_asyncio.transport import AsyncioTcpTransport, AsyncioUdpTransport
+from pyraft_asyncio.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     ApplyResult,
@@ -95,7 +95,7 @@ from raft.types import (
 try:
     __version__ = _pkg_version("pyraft-asyncio")
 except PackageNotFoundError:  # pragma: no cover - source checkout without installed dist-info
-    __version__ = "0.2.0"
+    __version__ = "0.3.0"
 
 __all__ = [
     "AppendEntriesRequest",

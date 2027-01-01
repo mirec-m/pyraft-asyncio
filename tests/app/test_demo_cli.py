@@ -12,7 +12,7 @@ import asyncio
 from pathlib import Path
 
 from demo_cli import DemoCluster, DemoShell
-from raft import RaftConfig
+from pyraft_asyncio import RaftConfig
 
 
 def _fast_config() -> RaftConfig:

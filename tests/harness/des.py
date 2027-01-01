@@ -34,7 +34,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import assert_never
 
-from raft.core import (
+from pyraft_asyncio.core import (
     ApplyEntriesEffect,
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
@@ -62,8 +62,8 @@ from raft.core import (
     StartEvent,
     TakeSnapshotEvent,
 )
-from raft.interfaces import StateMachine
-from raft.types import (
+from pyraft_asyncio.interfaces import StateMachine
+from pyraft_asyncio.types import (
     EntryKind,
     HardState,
     LogEntry,

@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol
 
-from raft.types import (
+from pyraft_asyncio.types import (
     ApplyResult,
     HardState,
     LogEntry,

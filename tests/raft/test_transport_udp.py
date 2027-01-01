@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 from kv_app import KVClient, KVNode, KVStateMachine
-from raft import (
+from pyraft_asyncio import (
     AppendEntriesRequest,
     AsyncioUdpTransport,
     EntryKind,
@@ -40,7 +40,7 @@ from raft import (
     Role,
     RpcMessage,
 )
-from raft.transport import encode_rpc
+from pyraft_asyncio.transport import encode_rpc
 
 
 def test_udp_transport_validation_and_bound_port_before_start() -> None:

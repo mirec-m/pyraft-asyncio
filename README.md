@@ -5,16 +5,22 @@
 A standard-compliant, zero-runtime-dependency **Python 3.12+ `asyncio` Raft** consensus library built with a **sans-I/O core**, atomic CRC32 single-file and segmented WAL storage, TCP and UDP transports, a deterministic Discrete-Event Simulator (DES), and a linearizable replicated Key-Value Store sample application.
 
 > **About & Project Status (Experimental / Educational)**
-> This repository was created as a hands-on exploration of the **Raft consensus protocol** and **AI-assisted software engineering** in Python 3.12+ `asyncio`. While it includes a thorough automated test suite (317 tests, deterministic chaos fuzzing, linearizability checking, strict `mypy`, and CI), it has **not** undergone an independent security or protocol audit and is **not intended for mission-critical production workloads** (the built-in TCP/UDP transports are also unencrypted).
+> This repository was created as a hands-on exploration of the **Raft consensus protocol** and **AI-assisted software engineering** in Python 3.12+ `asyncio`. While it includes a thorough automated test suite (321 tests, deterministic chaos fuzzing, linearizability checking, strict `mypy`, and CI), it has **not** undergone an independent security or protocol audit and is **not intended for mission-critical production workloads** (the built-in TCP/UDP transports are also unencrypted).
 
 ## Installation
 
-Install directly from GitHub (Python 3.12+, zero runtime dependencies):
+Install from PyPI (Python 3.12+, zero runtime dependencies):
+
+```bash
+pip install pyraft-asyncio
+# or with uv:
+uv add pyraft-asyncio
+```
+
+Or install the latest development version directly from GitHub:
 
 ```bash
 pip install git+https://github.com/mirec-m/pyraft-asyncio.git
-# or with uv:
-uv add git+https://github.com/mirec-m/pyraft-asyncio.git
 ```
 
 ## Protocol Features
@@ -27,11 +33,11 @@ Closely follows Ongaro & Ousterhout's [*In Search of an Understandable Consensus
 - **Log Compaction & Snapshotting (§7 / Figure 13):** Offset-indexed log with sentinel `log[0]`, atomic on-disk WAL compaction (`snapshot.dat` + WAL rewrite or prefix-segment deletion via `os.replace` + `fsync`), leader- and follower-side chunked `InstallSnapshot` RPC (`snapshot_chunk_bytes`), automatic threshold compaction (`snapshot_threshold_entries`), and on-demand `compact_log()`.
 - **Dynamic Membership Changes (Dissertation §4.1 + July 2015 Erratum):** Single-server `add_server` / `remove_server`, immediate activation on append with revert on truncation, `no_current_term_commit` erratum guard, `join=True` non-voting joining nodes, leader self-removal (§4.2.2), and voter persistence inside snapshots.
 
-## Quick Start (Standalone `raft` Library)
+## Quick Start (Standalone `pyraft_asyncio` Library)
 
-A complete, self-contained 3-node local cluster using only `raft` (no repo examples needed).
+A complete, self-contained 3-node local cluster using only `pyraft_asyncio` (no repo examples needed).
 
-To use `raft` in your own application, you plug three components into each `RaftNode`:
+To use `pyraft_asyncio` in your own application, you plug three components into each `RaftNode`:
 1. **Your `StateMachine`** — your in-memory application logic (here, a simple replicated counter). Every node runs its own copy; Raft guarantees every node receives the exact same committed commands in the exact same order.
 2. **A `Storage` backend** — saves each node's Raft state to disk so it survives crashes and restarts (current term, who it voted for, log entries, and snapshots). The example uses **`FileWalStorage`**, which writes every change to a checksummed, crash-safe **Write-Ahead Log (WAL)** file (`raft.wal`) + `snapshot.dat` inside a dedicated folder per node. *(Alternatives: `SegmentedWalStorage` for rolling multi-file logs in larger clusters, or `InMemoryStorage` for fast ephemeral tests.)*
 3. **A `Transport`** — sends Raft RPC messages between nodes over the network (`AsyncioTcpTransport` or `AsyncioUdpTransport`).
@@ -42,7 +48,7 @@ import json
 import tempfile
 from pathlib import Path
 
-from raft import (
+from pyraft_asyncio import (
     AsyncioTcpTransport,
     FileWalStorage,
     LeadershipLostError,
@@ -181,7 +187,7 @@ asyncio.run(main())
 └── workflows/
     └── ci.yml               # GitHub Actions CI: ruff, mypy, pytest (3.12/3.13), wheel verify
 src/
-└── raft/                    # Installable Raft consensus library (PEP 561 typed)
+└── pyraft_asyncio/          # Installable Raft consensus library (PEP 561 typed)
     ├── py.typed             # Type-checking marker for downstream mypy/pyright users
     ├── types.py             # Frozen RPC, LogEntry, Snapshot, HardState, and RaftError types
     ├── interfaces.py        # Protocols: StateMachine, Storage, Transport, RaftNodeProtocol
@@ -231,11 +237,11 @@ docs/
 ### How to Read This Codebase
 If you are new to Raft or exploring this repository to learn how a consensus engine fits together, this reading order builds up one layer at a time:
 
-1. **Data types & contracts:** Start with [src/raft/types.py](src/raft/types.py) (RPCs, `LogEntry`, `HardState`, `Snapshot`, exceptions), [src/raft/interfaces.py](src/raft/interfaces.py) (`StateMachine`, `Storage`, `Transport`), and [src/raft/events.py](src/raft/events.py) (`RaftConfig`, `RaftEvent`, `RaftEffect`).
-2. **In-memory state & pure protocol:** Read [src/raft/_state.py](src/raft/_state.py) (`_RaftLog` sentinel compaction, `_LeaderState`, `_SnapshotReceiver`, `_StepContext`) and then [src/raft/core.py](src/raft/core.py) starting from `RaftCore.step()`.
-3. **Async runtime wiring:** Read [src/raft/node.py](src/raft/node.py) to see how `RaftNode._actor_loop()` feeds events into `RaftCore`, batches proposals, and runs `PersistEffect` before network/app effects.
-4. **Durability & networking:** Explore [src/raft/storage/_wal_common.py](src/raft/storage/_wal_common.py), [src/raft/storage/wal.py](src/raft/storage/wal.py), and [src/raft/storage/segmented_wal.py](src/raft/storage/segmented_wal.py) for crash-safe two-step compaction, then [src/raft/transport/tcp.py](src/raft/transport/tcp.py) and [src/raft/transport/udp.py](src/raft/transport/udp.py) for framing and out-of-order datagram reassembly.
-5. **Testing & real application:** Read [tests/harness/des.py](tests/harness/des.py), [tests/harness/invariants.py](tests/harness/invariants.py), and [tests/harness/linearizability.py](tests/harness/linearizability.py) to see how distributed chaos is tested deterministically, and [examples/kv_app/](examples/kv_app) to see client deduplication, CAS, and linearizable reads in practice.
+1. **Data types & contracts:** Start with [src/pyraft_asyncio/types.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/types.py) (RPCs, `LogEntry`, `HardState`, `Snapshot`, exceptions), [src/pyraft_asyncio/interfaces.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/interfaces.py) (`StateMachine`, `Storage`, `Transport`), and [src/pyraft_asyncio/events.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/events.py) (`RaftConfig`, `RaftEvent`, `RaftEffect`).
+2. **In-memory state & pure protocol:** Read [src/pyraft_asyncio/_state.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/_state.py) (`_RaftLog` sentinel compaction, `_LeaderState`, `_SnapshotReceiver`, `_StepContext`) and then [src/pyraft_asyncio/core.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/core.py) starting from `RaftCore.step()`.
+3. **Async runtime wiring:** Read [src/pyraft_asyncio/node.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/node.py) to see how `RaftNode._actor_loop()` feeds events into `RaftCore`, batches proposals, and runs `PersistEffect` before network/app effects.
+4. **Durability & networking:** Explore [src/pyraft_asyncio/storage/_wal_common.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/storage/_wal_common.py), [src/pyraft_asyncio/storage/wal.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/storage/wal.py), and [src/pyraft_asyncio/storage/segmented_wal.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/storage/segmented_wal.py) for crash-safe two-step compaction, then [src/pyraft_asyncio/transport/tcp.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/transport/tcp.py) and [src/pyraft_asyncio/transport/udp.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/src/pyraft_asyncio/transport/udp.py) for framing and out-of-order datagram reassembly.
+5. **Testing & real application:** Read [tests/harness/des.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/tests/harness/des.py), [tests/harness/invariants.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/tests/harness/invariants.py), and [tests/harness/linearizability.py](https://github.com/mirec-m/pyraft-asyncio/blob/main/tests/harness/linearizability.py) to see how distributed chaos is tested deterministically, and [examples/kv_app/](https://github.com/mirec-m/pyraft-asyncio/tree/main/examples/kv_app) to see client deduplication, CAS, and linearizable reads in practice.
 
 ## Development & Repo Examples
 
@@ -246,7 +252,7 @@ uv sync --python 3.12 --group dev
 
 ### Running Tests, Coverage, Type Checking & Linting
 ```bash
-.venv/bin/pytest --cov=kv_app --cov=raft --cov-branch --cov-report=term-missing -v
+.venv/bin/pytest --cov=kv_app --cov=pyraft_asyncio --cov-branch --cov-report=term-missing -v
 .venv/bin/mypy src examples tests
 .venv/bin/ruff check src examples tests
 .venv/bin/ruff format --check src examples tests
@@ -264,7 +270,7 @@ Launch a live local Raft + KV cluster with real TCP or UDP sockets and on-disk W
 ```
 
 ### Multi-Process Cluster (3 Separate Terminals Locally)
-Run 3 real OS processes using [cluster_local.json](examples/cluster_local.json) (press `Ctrl-C` or `kill -9` in any terminal to trigger a real failover, then restart it with the same `--data-dir` to watch WAL/snapshot recovery):
+Run 3 real OS processes using [cluster_local.json](https://github.com/mirec-m/pyraft-asyncio/blob/main/examples/cluster_local.json) (press `Ctrl-C` or `kill -9` in any terminal to trigger a real failover, then restart it with the same `--data-dir` to watch WAL/snapshot recovery):
 
 ```bash
 # Terminal 1
@@ -320,7 +326,7 @@ import tempfile
 from pathlib import Path
 
 from kv_app import KVClient, KVNode, KVStateMachine
-from raft import AsyncioTcpTransport, FileWalStorage, RaftConfig, RaftNode
+from pyraft_asyncio import AsyncioTcpTransport, FileWalStorage, RaftConfig, RaftNode
 
 
 async def main() -> None:
@@ -368,6 +374,6 @@ asyncio.run(main())
 - Diego Ongaro & John Ousterhout, [*In Search of an Understandable Consensus Algorithm (Extended Version)*](https://raft.github.io/raft.pdf) (USENIX ATC 2014)
 - Diego Ongaro, *Consensus: Bridging Theory and Practice* (Stanford PhD Dissertation, 2014) + July 2015 single-server membership erratum
 - Architectural inspiration: [`etcd/raft`](https://github.com/etcd-io/raft) (sans-I/O core), [`MicroRaft`](https://github.com/MicroRaft/MicroRaft) (single-threaded actor model), [`LogCabin`](https://github.com/logcabin/logcabin), and Jon Gjengset's [*Students' Guide to Raft*](https://thesquareplanet.com/blog/students-guide-to-raft/)
-- Detailed design log and failure matrix: [docs/PLAN.md](docs/PLAN.md)
-- Release history: [CHANGELOG.md](CHANGELOG.md)
-- License: [MIT](LICENSE)
+- Detailed design log and failure matrix: [docs/PLAN.md](https://github.com/mirec-m/pyraft-asyncio/blob/main/docs/PLAN.md)
+- Release history: [CHANGELOG.md](https://github.com/mirec-m/pyraft-asyncio/blob/main/CHANGELOG.md)
+- License: [MIT](https://github.com/mirec-m/pyraft-asyncio/blob/main/LICENSE)

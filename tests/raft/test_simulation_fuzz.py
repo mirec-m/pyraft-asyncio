@@ -37,7 +37,7 @@ from kv_app import (
     decode_result,
     encode_command,
 )
-from raft import RaftConfig
+from pyraft_asyncio import RaftConfig
 from tests.harness.des import NetworkConfig, SimulatedCluster
 from tests.harness.linearizability import HistoryOp, check_kv_linearizability
 

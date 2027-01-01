@@ -4,6 +4,17 @@ All notable changes to `pyraft-asyncio` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (while `0.x`, minor versions may include small public API renames).
 
+## [0.3.0] - 2027-01-01
+
+### Changed
+- **Breaking (Import Package Rename):** Renamed the top-level Python import package from `raft` to `pyraft_asyncio` (`from pyraft_asyncio import RaftNode`) to match the PyPI distribution name (`pip install pyraft-asyncio`) and avoid top-level namespace collisions on PyPI.
+- Updated `README.md` with `pip install pyraft-asyncio` instructions and absolute GitHub URLs so links render cleanly on PyPI.
+- Added `Changelog` URL and explicit `[tool.hatch.build.targets.sdist]` includes to `pyproject.toml`.
+
+### Added
+- Targeted tests for out-of-order and duplicate `InstallSnapshot` chunks (late duplicate chunk 0, mismatched/corrupt duplicate rejection, ahead-of-order gap leader restart, and multi-chunk DES transfer under heavy drop/duplicate/jitter) and shuffled/duplicate UDP datagram fragment reassembly.
+- Automated PyPI Trusted Publishing (OIDC) GitHub Actions workflow (`.github/workflows/release.yml`) supporting both live PyPI releases and manual TestPyPI dry runs.
+
 ## [0.2.0] - 2026-12-29
 
 ### Changed

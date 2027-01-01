@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import pytest
 
-from raft.core import PersistEffect, RaftEffect, SendRpcEffect
-from raft.types import (
+from pyraft_asyncio.core import PersistEffect, RaftEffect, SendRpcEffect
+from pyraft_asyncio.types import (
     EntryKind,
     HardState,
     LogEntry,

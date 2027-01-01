@@ -45,7 +45,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from raft.core import (
+from pyraft_asyncio.core import (
     ApplyEntriesEffect,
     ConfigChangeCommittedEffect,
     InstallSnapshotEffect,
@@ -55,7 +55,7 @@ from raft.core import (
     ReadBarrierReadyEffect,
     SendRpcEffect,
 )
-from raft.types import LogEntry, LogIndex, NodeId, Role, Term
+from pyraft_asyncio.types import LogEntry, LogIndex, NodeId, Role, Term
 
 
 class InvariantViolation(AssertionError):

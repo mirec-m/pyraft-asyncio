@@ -42,7 +42,7 @@ if _EXAMPLES_DIR not in sys.path:
     sys.path.insert(0, _EXAMPLES_DIR)
 
 from kv_app import ClusterUnavailableError, KVClient, KVNode, KVStateMachine  # noqa: E402
-from raft import (  # noqa: E402
+from pyraft_asyncio import (  # noqa: E402
     AsyncioTcpTransport,
     AsyncioUdpTransport,
     FileWalStorage,

@@ -12,7 +12,7 @@ import base64
 import binascii
 from typing import Any
 
-from raft.types import EntryKind, LogEntry
+from pyraft_asyncio.types import EntryKind, LogEntry
 
 # Cap protocol integers at signed 64-bit max (2^63 - 1) so malformed network/disk payloads
 # containing huge Python arbitrary-precision ints cannot waste memory or break interoperability.

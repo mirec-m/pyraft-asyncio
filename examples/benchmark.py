@@ -49,7 +49,7 @@ if _EXAMPLES_DIR not in sys.path:
     sys.path.insert(0, _EXAMPLES_DIR)
 
 from kv_app import KVClient, KVNode, KVStateMachine  # noqa: E402
-from raft import (  # noqa: E402
+from pyraft_asyncio import (  # noqa: E402
     AsyncioTcpTransport,
     AsyncioUdpTransport,
     FileWalStorage,
@@ -60,7 +60,7 @@ from raft import (  # noqa: E402
     Role,
     SegmentedWalStorage,
 )
-from raft.interfaces import Storage  # noqa: E402
+from pyraft_asyncio.interfaces import Storage  # noqa: E402
 
 # Storage backends ordered roughly from fastest (in-memory upper bound) to
 # durable disk-backed WALs (fsync flushes every append/vote to disk).

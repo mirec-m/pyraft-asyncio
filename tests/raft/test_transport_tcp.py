@@ -18,8 +18,8 @@ import struct
 
 import pytest
 
-from raft.transport import AsyncioTcpTransport, decode_rpc, encode_rpc
-from raft.types import (
+from pyraft_asyncio.transport import AsyncioTcpTransport, decode_rpc, encode_rpc
+from pyraft_asyncio.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     EntryKind,

@@ -32,7 +32,7 @@ from typing import Any
 
 import pytest
 
-from raft import (
+from pyraft_asyncio import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     ApplyEntriesEffect,
@@ -78,7 +78,7 @@ from raft import (
     WalCorruptionError,
     __version__,
 )
-from raft.transport.codec import decode_rpc, encode_rpc
+from pyraft_asyncio.transport.codec import decode_rpc, encode_rpc
 from tests.harness.des import SimulatedCluster
 from tests.harness.invariants import InvariantViolation, RaftInvariantMonitor
 

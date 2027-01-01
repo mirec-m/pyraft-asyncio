@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Literal, Self, assert_never
 
-from raft.core import (
+from pyraft_asyncio.core import (
     ApplyEntriesEffect,
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
@@ -62,8 +62,8 @@ from raft.core import (
     StartEvent,
     TakeSnapshotEvent,
 )
-from raft.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
-from raft.types import (
+from pyraft_asyncio.interfaces import RaftNodeProtocol, StateMachine, Storage, Transport
+from pyraft_asyncio.types import (
     ApplyResult,
     ConfigChangeError,
     EntryKind,

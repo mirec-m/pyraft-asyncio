@@ -21,12 +21,12 @@ import binascii
 import json
 from typing import Any, NoReturn
 
-from raft._serde import (
+from pyraft_asyncio._serde import (
     MAX_PROTOCOL_INT,
     decode_log_entry_dict,
     encode_log_entry_dict,
 )
-from raft.types import (
+from pyraft_asyncio.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     InstallSnapshotRequest,

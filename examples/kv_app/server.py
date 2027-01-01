@@ -27,8 +27,8 @@ from kv_app.commands import (
 )
 from kv_app.errors import StaleSequenceError
 from kv_app.state_machine import KVStateMachine
-from raft.interfaces import RaftNodeProtocol
-from raft.types import NodeId, NodeStatus
+from pyraft_asyncio.interfaces import RaftNodeProtocol
+from pyraft_asyncio.types import NodeId, NodeStatus
 
 
 class KVNode:

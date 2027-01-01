@@ -14,7 +14,7 @@ import random
 
 import pytest
 
-from raft.core import (
+from pyraft_asyncio.core import (
     ClientProposalEvent,
     ElectionTimeoutEvent,
     PersistEffect,
@@ -26,7 +26,7 @@ from raft.core import (
     SendRpcEffect,
     StartEvent,
 )
-from raft.types import (
+from pyraft_asyncio.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     EntryKind,
@@ -258,7 +258,7 @@ def test_figure_7_log_divergence_convergence(label: str, follower_terms: list[in
     )
     # Elect n1 legitimately in term 8 (starting from term 7 -> election increments to term 8)
     # and use direct RPC exchange so n2 cannot interrupt n1.
-    from raft import RequestVoteResponse, ResetElectionTimerEffect
+    from pyraft_asyncio import RequestVoteResponse, ResetElectionTimerEffect
 
     leader = RaftCore(
         "n1",

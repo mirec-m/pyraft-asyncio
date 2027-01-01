@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from kv_app import KVClient, KVNode, KVStateMachine, VersionedValue
-from raft import (
+from pyraft_asyncio import (
     AsyncioTcpTransport,
     ClientProposalEvent,
     ConfigChangeCommittedEffect,
@@ -41,7 +41,7 @@ from raft import (
     StartEvent,
     encode_voters,
 )
-from raft.types import (
+from pyraft_asyncio.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     EntryKind,
@@ -85,7 +85,7 @@ def test_2015_erratum_blocks_config_change_before_current_term_commit() -> None:
         config=RaftConfig(pre_vote=False, append_noop_on_election=False),
         rng=random.Random(1),
     )
-    from raft import ResetElectionTimerEffect
+    from pyraft_asyncio import ResetElectionTimerEffect
 
     start_eff = core.step(StartEvent(now_ms=0))
     timer_gen = next(

@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from raft.types import (
+from pyraft_asyncio.types import (
     HardState,
     LogEntry,
     LogIndex,

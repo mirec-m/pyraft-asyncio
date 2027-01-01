@@ -49,8 +49,8 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self
 
-from raft.interfaces import Storage
-from raft.storage._wal_common import (
+from pyraft_asyncio.interfaces import Storage
+from pyraft_asyncio.storage._wal_common import (
     DEFAULT_MAX_RECORD_BYTES,
     DEFAULT_MAX_SNAPSHOT_BYTES,
     SEGMENT_RE,
@@ -69,7 +69,7 @@ from raft.storage._wal_common import (
     scan_wal_file,
     sweep_tmp_files,
 )
-from raft.types import HardState, LogEntry, LogIndex, PersistedState, Snapshot
+from pyraft_asyncio.types import HardState, LogEntry, LogIndex, PersistedState, Snapshot
 
 # Backward-compatible internal aliases used by tests.
 _encode_record = encode_record

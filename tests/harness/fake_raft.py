@@ -25,8 +25,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from raft.interfaces import RaftNodeProtocol, StateMachine
-from raft.types import (
+from pyraft_asyncio.interfaces import RaftNodeProtocol, StateMachine
+from pyraft_asyncio.types import (
     ApplyResult,
     EntryKind,
     LogEntry,

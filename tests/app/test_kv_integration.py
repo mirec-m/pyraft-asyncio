@@ -26,14 +26,14 @@ from kv_app import (
     StaleSequenceError,
     VersionedValue,
 )
-from raft import (
+from pyraft_asyncio import (
     ApplyResult,
     LeadershipLostError,
     NotLeaderError,
     ProposalTimeoutError,
     Role,
 )
-from raft.types import LogIndex
+from pyraft_asyncio.types import LogIndex
 from tests.app.conftest import KVClusterFixture
 
 

@@ -19,8 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from raft.storage import FileWalStorage, InMemoryStorage, WalCorruptionError
-from raft.types import EntryKind, HardState, LogEntry, PersistedState
+from pyraft_asyncio.storage import FileWalStorage, InMemoryStorage, WalCorruptionError
+from pyraft_asyncio.types import EntryKind, HardState, LogEntry, PersistedState
 
 
 def _cmd(index: int, term: int, data: bytes) -> LogEntry:

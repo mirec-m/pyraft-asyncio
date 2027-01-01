@@ -30,7 +30,7 @@ from kv_app import (
     decode_result,
     encode_command,
 )
-from raft import (
+from pyraft_asyncio import (
     AsyncioTcpTransport,
     FileWalStorage,
     HardState,
@@ -50,8 +50,8 @@ from raft import (
     TakeSnapshotEvent,
     WalCorruptionError,
 )
-from raft.transport import decode_rpc, encode_rpc
-from raft.types import AppendEntriesRequest, AppendEntriesResponse, EntryKind
+from pyraft_asyncio.transport import decode_rpc, encode_rpc
+from pyraft_asyncio.types import AppendEntriesRequest, AppendEntriesResponse, EntryKind
 from tests.harness.des import NetworkConfig, SimulatedCluster
 
 
@@ -573,7 +573,12 @@ def test_figure_13_stale_suffix_retention_discard_chunking_and_overlap_ae() -> N
     assert resp_bad == InstallSnapshotResponse(term=5, last_included_index=0)
 
     # 7. Leader steps down on higher-term InstallSnapshotResponse and ignores stale-term reply.
-    from raft import ElectionTimeoutEvent, RequestVoteResponse, ResetElectionTimerEffect, StartEvent
+    from pyraft_asyncio import (
+        ElectionTimeoutEvent,
+        RequestVoteResponse,
+        ResetElectionTimerEffect,
+        StartEvent,
+    )
 
     leader = RaftCore(
         "n1",
@@ -649,7 +654,7 @@ async def test_e2e_kv_auto_compaction_and_install_snapshot_catch_up(tmp_path: Pa
     raft_nodes: dict[NodeId, object] = {}
     kv_nodes: dict[NodeId, KVNode] = {}
 
-    from raft import RaftNode
+    from pyraft_asyncio import RaftNode
 
     typed_raft: dict[NodeId, RaftNode] = {}
 
@@ -770,7 +775,7 @@ async def test_figure_13_rule_7_truncates_conflicting_suffix_on_disk(tmp_path: P
     Why it matters: If `InstallSnapshot` did not emit `truncate_from=1` to disk, stale entries 4..5
     (term 1) would survive in the WAL and collide with the new term-3 log on restart.
     """
-    from raft import (
+    from pyraft_asyncio import (
         AppendEntriesRequest,
         PersistEffect,
         RaftCore,
@@ -995,7 +1000,7 @@ def test_install_snapshot_out_of_order_gap_triggers_clean_leader_restart() -> No
     Why it matters: Proves the stop-and-wait leader/follower handshake recovers cleanly from
     out-of-order gaps without installing truncated bytes or stalling permanently.
     """
-    from raft import (
+    from pyraft_asyncio import (
         ClientProposalEvent,
         ElectionTimeoutEvent,
         HeartbeatTimeoutEvent,

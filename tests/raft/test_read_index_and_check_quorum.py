@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from kv_app import KVClient, KVNode, KVStateMachine, VersionedValue
-from raft import (
+from pyraft_asyncio import (
     AsyncioTcpTransport,
     ElectionTimeoutEvent,
     FileWalStorage,
@@ -32,7 +32,7 @@ from raft import (
     SendRpcEffect,
     StartEvent,
 )
-from raft.types import AppendEntriesRequest, AppendEntriesResponse, RequestVoteResponse
+from pyraft_asyncio.types import AppendEntriesRequest, AppendEntriesResponse, RequestVoteResponse
 from tests.harness.des import SimulatedCluster
 
 # --- 1. ReadIndex (§6.4) Zero-Log-Write Linearizable Reads ---
@@ -95,7 +95,7 @@ def test_read_index_ignores_stale_ctx_and_accepts_log_mismatch_ack() -> None:
         config=RaftConfig(pre_vote=False, use_read_index=True, append_noop_on_election=True),
         rng=random.Random(1),
     )
-    from raft import ResetElectionTimerEffect
+    from pyraft_asyncio import ResetElectionTimerEffect
 
     start_eff = core.step(StartEvent(now_ms=0))
     timer_gen = next(

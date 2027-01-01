@@ -51,9 +51,9 @@ from collections.abc import Awaitable, Callable, Mapping
 from types import TracebackType
 from typing import Self
 
-from raft.interfaces import Transport
-from raft.transport.codec import decode_rpc, encode_rpc
-from raft.types import NodeId, RpcMessage
+from pyraft_asyncio.interfaces import Transport
+from pyraft_asyncio.transport.codec import decode_rpc, encode_rpc
+from pyraft_asyncio.types import NodeId, RpcMessage
 
 # 4-byte big-endian unsigned integer header giving the exact byte length of each TCP frame.
 _LEN_STRUCT = struct.Struct(">I")

@@ -66,7 +66,7 @@ from kv_http import (  # noqa: E402
     parse_addr,
     parse_peer_map,
 )
-from raft import (  # noqa: E402
+from pyraft_asyncio import (  # noqa: E402
     AsyncioTcpTransport,
     AsyncioUdpTransport,
     ConfigChangeError,
@@ -81,7 +81,7 @@ from raft import (  # noqa: E402
     RaftNode,
     SegmentedWalStorage,
 )
-from raft.interfaces import Storage  # noqa: E402
+from pyraft_asyncio.interfaces import Storage  # noqa: E402
 
 ServerTransport = AsyncioTcpTransport | AsyncioUdpTransport
 

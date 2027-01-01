@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import pytest
 
 from kv_app import KVNode, KVStateMachine
-from raft.types import NodeId
+from pyraft_asyncio.types import NodeId
 from tests.harness.fake_raft import FakeRaftCluster
 
 

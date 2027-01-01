@@ -55,9 +55,9 @@ from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Self
 
-from raft.interfaces import Transport
-from raft.transport.codec import decode_rpc, encode_rpc
-from raft.types import NodeId, RpcMessage
+from pyraft_asyncio.interfaces import Transport
+from pyraft_asyncio.transport.codec import decode_rpc, encode_rpc
+from pyraft_asyncio.types import NodeId, RpcMessage
 
 _MAGIC = b"RU"  # "Raft UDP"
 _HEADER_STRUCT = struct.Struct(">2sIHHI")  # (magic, msg_id, part_idx, total_parts, crc32)

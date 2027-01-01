@@ -17,7 +17,7 @@ from collections.abc import Sequence
 import pytest
 
 from benchmark import format_comparison, run_suite
-from raft.core import (
+from pyraft_asyncio.core import (
     ClientProposalBatchEvent,
     ClientProposalEvent,
     ElectionTimeoutEvent,
@@ -33,11 +33,11 @@ from raft.core import (
     SendRpcEffect,
     StartEvent,
 )
-from raft.interfaces import StateMachine
-from raft.node import RaftNode
-from raft.storage.wal import InMemoryStorage
-from raft.transport.tcp import AsyncioTcpTransport
-from raft.types import (
+from pyraft_asyncio.interfaces import StateMachine
+from pyraft_asyncio.node import RaftNode
+from pyraft_asyncio.storage.wal import InMemoryStorage
+from pyraft_asyncio.transport.tcp import AsyncioTcpTransport
+from pyraft_asyncio.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     HardState,

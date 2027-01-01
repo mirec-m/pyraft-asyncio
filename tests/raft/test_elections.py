@@ -12,7 +12,7 @@ import random
 
 import pytest
 
-from raft.core import (
+from pyraft_asyncio.core import (
     ElectionTimeoutEvent,
     HeartbeatTimeoutEvent,
     PersistEffect,
@@ -23,7 +23,7 @@ from raft.core import (
     SendRpcEffect,
     StartEvent,
 )
-from raft.types import (
+from pyraft_asyncio.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     EntryKind,

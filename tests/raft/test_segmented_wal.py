@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 
 from kv_app import KVClient, KVNode, KVStateMachine
-from raft import (
+from pyraft_asyncio import (
     AsyncioTcpTransport,
     EntryKind,
     HardState,
@@ -41,7 +41,7 @@ from raft import (
     Snapshot,
     WalCorruptionError,
 )
-from raft.storage.wal import _encode_snapshot
+from pyraft_asyncio.storage.wal import _encode_snapshot
 
 
 def _cmd(index: int, term: int, payload: bytes) -> LogEntry:

@@ -19,8 +19,8 @@ from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
-from raft.events import PersistEffect, RaftEffect
-from raft.types import (
+from pyraft_asyncio.events import PersistEffect, RaftEffect
+from pyraft_asyncio.types import (
     EntryKind,
     HardState,
     LogEntry,

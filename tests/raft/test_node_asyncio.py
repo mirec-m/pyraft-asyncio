@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from raft import (
+from pyraft_asyncio import (
     AsyncioTcpTransport,
     FileWalStorage,
     HardState,
@@ -273,7 +273,7 @@ async def test_stopped_node_and_timeout_errors() -> None:
     await node.start()
     try:
         # Elect n1 legitimately by injecting a single vote from n2 while peers stay unreachable.
-        from raft import RequestVoteResponse
+        from pyraft_asyncio import RequestVoteResponse
 
         deadline = asyncio.get_running_loop().time() + 1.0
         while (
@@ -490,7 +490,7 @@ async def test_malformed_append_entries_rejected_without_crashing_or_corrupting(
     voter list, persisting it would permanently brick the follower on reboot.
     `RaftCore` must validate the entire batch before mutating term or log.
     """
-    from raft import AppendEntriesRequest, EntryKind, LogEntry, RaftCore, RpcReceivedEvent
+    from pyraft_asyncio import AppendEntriesRequest, EntryKind, LogEntry, RaftCore, RpcReceivedEvent
 
     core = RaftCore("n2", ["n1", "n3"])
     # 1. Non-contiguous index (prev_log_index=0, but first entry claims index=99).

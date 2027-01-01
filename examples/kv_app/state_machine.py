@@ -43,8 +43,8 @@ from kv_app.commands import (
     validate_key,
 )
 from kv_app.errors import CodecError, InvalidKeyError, InvalidValueError
-from raft.interfaces import StateMachine
-from raft.types import LogIndex
+from pyraft_asyncio.interfaces import StateMachine
+from pyraft_asyncio.types import LogIndex
 
 
 class KVStateMachine(StateMachine):

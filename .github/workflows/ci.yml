@@ -61,7 +61,7 @@ jobs:
         run: uv sync --frozen --group dev
 
       - name: Run test suite with branch coverage
-        run: uv run pytest --cov=kv_app --cov=raft --cov-branch --cov-report=term-missing -v
+        run: uv run pytest --cov=kv_app --cov=pyraft_asyncio --cov-branch --cov-report=term-missing -v
 
   package:
     name: Build & Verify Wheel
@@ -88,12 +88,12 @@ jobs:
           assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
           with zipfile.ZipFile(wheels[0]) as zf:
               names = set(zf.namelist())
-          assert "raft/__init__.py" in names, "Missing raft package in wheel"
-          assert "raft/py.typed" in names, "Missing PEP 561 py.typed marker in wheel"
+          assert "pyraft_asyncio/__init__.py" in names, "Missing pyraft_asyncio package in wheel"
+          assert "pyraft_asyncio/py.typed" in names, "Missing PEP 561 py.typed marker in wheel"
           assert not any(n.startswith("kv_app/") for n in names), "Examples must not ship in wheel"
           assert any(n.endswith("licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
           print(f"Verified wheel {wheels[0].name} ({len(names)} files)")
           PY
           uv venv /tmp/wheel-smoke
           uv pip install --python /tmp/wheel-smoke/bin/python dist/*.whl
-          /tmp/wheel-smoke/bin/python -c "import raft; assert hasattr(raft, 'RaftNode') and hasattr(raft, 'AsyncioUdpTransport') and hasattr(raft, 'SegmentedWalStorage'); print('Clean wheel import OK')"
+          /tmp/wheel-smoke/bin/python -c "import pyraft_asyncio; assert hasattr(pyraft_asyncio, 'RaftNode') and hasattr(pyraft_asyncio, 'AsyncioUdpTransport') and hasattr(pyraft_asyncio, 'SegmentedWalStorage'); print('Clean wheel import OK')"

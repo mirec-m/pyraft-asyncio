@@ -24,7 +24,7 @@ from kv_app import (
     PutResult,
     VersionedValue,
 )
-from raft import AsyncioTcpTransport, FileWalStorage, NodeId, RaftConfig, RaftNode, Role
+from pyraft_asyncio import AsyncioTcpTransport, FileWalStorage, NodeId, RaftConfig, RaftNode, Role
 from tests.harness.linearizability import HistoryOp, check_kv_linearizability
 
 

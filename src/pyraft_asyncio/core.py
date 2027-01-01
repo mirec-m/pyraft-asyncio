@@ -51,8 +51,8 @@ from collections import deque
 from collections.abc import Sequence
 from typing import assert_never
 
-from raft._state import _LeaderState, _RaftLog, _SnapshotReceiver, _StepContext
-from raft.events import (
+from pyraft_asyncio._state import _LeaderState, _RaftLog, _SnapshotReceiver, _StepContext
+from pyraft_asyncio.events import (
     ApplyEntriesEffect,
     CancelElectionTimerEffect,
     CancelHeartbeatTimerEffect,
@@ -83,7 +83,7 @@ from raft.events import (
     decode_voters,
     encode_voters,
 )
-from raft.types import (
+from pyraft_asyncio.types import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     EntryKind,

@@ -1,0 +1,131 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Destination package index"
+        required: true
+        default: "testpypi"
+        type: choice
+        options:
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Verify & Build Distributions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dev dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Verify release tag matches pyproject.toml version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          uv run python - <<'PY'
+          import os, tomllib
+          with open("pyproject.toml", "rb") as f:
+              version = tomllib.load(f)["project"]["version"]
+          expected_tag = f"v{version}"
+          actual_tag = os.environ["RELEASE_TAG"]
+          assert actual_tag == expected_tag, (
+              f"Release tag {actual_tag!r} does not match pyproject.toml version {expected_tag!r}"
+          )
+          print(f"Tag {actual_tag} matches pyproject.toml version {version}")
+          PY
+
+      - name: Check formatting, lint, types, and tests
+        run: |
+          uv run ruff format --check src examples tests
+          uv run ruff check src examples tests
+          uv run mypy src examples tests
+          uv run pytest -q
+
+      - name: Build sdist and wheel
+        run: uv build --out-dir dist
+
+      - name: Verify wheel contents and clean install
+        run: |
+          python - <<'PY'
+          import pathlib, zipfile
+
+          wheels = list(pathlib.Path("dist").glob("*.whl"))
+          sdists = list(pathlib.Path("dist").glob("*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, got {sdists}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          assert "pyraft_asyncio/__init__.py" in names, "Missing pyraft_asyncio package in wheel"
+          assert "pyraft_asyncio/py.typed" in names, "Missing PEP 561 py.typed marker in wheel"
+          assert not any(n.startswith("kv_app/") for n in names), "Examples must not ship in wheel"
+          assert any(n.endswith("licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
+          print(f"Verified {wheels[0].name} and {sdists[0].name}")
+          PY
+          uv venv /tmp/wheel-smoke
+          uv pip install --python /tmp/wheel-smoke/bin/python dist/*.whl
+          /tmp/wheel-smoke/bin/python -c "import pyraft_asyncio; print('Clean install OK:', pyraft_asyncio.__version__)"
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: build-and-verify
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/pyraft-asyncio
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish to TestPyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build-and-verify
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pyraft-asyncio
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1

@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import pytest
 
-from raft.core import RaftConfig
-from raft.types import Role
+from pyraft_asyncio.core import RaftConfig
+from pyraft_asyncio.types import Role
 from tests.harness.des import NetworkConfig, SimulatedCluster
 
 
